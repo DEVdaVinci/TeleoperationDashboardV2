@@ -28,7 +28,7 @@ export function CameraMap({sample}: {sample: Sample}) {
   const {arm, uv, aspect} = sample.observation
   const height = 400 * aspect
   const mirror = ([x, y]: Point): XY => [400 * (1 - x), height * y]
-  return <svg viewBox={`0 0 400 ${height}`} role="img" aria-label="Mirrored camera, arm and hand">
+  return <svg viewBox={`0 0 400 ${height}`} role="img" aria-label="Camera, arm and hand">
     {sample.camera && <image href={sample.camera} transform="translate(400 0) scale(-1 1)"
       width={400} height={height} preserveAspectRatio="none" opacity={.77}/>}
     {arm.length > 0 && trace(arm.map(mirror), orange, 'arm')}

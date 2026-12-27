@@ -157,7 +157,7 @@ function App(){
       const request=directionRequest.current
       if(request && data.seq===request.seq) {
         if(!data.ok || data.action!=="directions" || data.state!=="HOLD" ||
-            data.applied_seq==null || !sameDirections(data.invert,request.expected)){
+            data.applied_seq==null || typeof data.resume_required!=="boolean" || !sameDirections(data.invert,request.expected)){
           return disconnect("Directions could not be verified. Reconnect before moving.")
         }
         clearTimeout(request.timer)
@@ -321,10 +321,10 @@ function App(){
             <section className="panel input">
               <div className="cap"><h2>Camera</h2>
                 <span className="source-name">{(current?.source??source)==="webcam"?"Webcam":"Test · local clip"}</span>
-                {!archive && <label className="mirror-control">
+                <label className="mirror-control">
                   <input type="checkbox" checked={mirror} onChange={()=>setMirror(!mirror)}/>
                   Mirror preview
-                </label>}
+                </label>
                 <b className={"track "+(current?.observation.tracked?"ok":"")}>
                   {current?.observation.tracked?current.side+" tracked":current?"Searching":"Off"}
                 </b>
