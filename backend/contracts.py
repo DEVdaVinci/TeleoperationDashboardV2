@@ -1,7 +1,7 @@
 """Local stream contract. All deadlines use the host monotonic clock in ms."""
 from math import isfinite
 from time import monotonic_ns
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 MAX_AGE = 500
 ACTIONS = ("follow", "neutral", "arm", "hold", "stop", "reset", "record", "finish")
@@ -18,6 +18,9 @@ class Observation(TypedDict):
     world: list[list[float]]
     hands: int
     label: str | None
+    # Optional fields on synthetic and pre-upgrade observations.
+    association: NotRequired[str]
+    tracking_reason: NotRequired[str]
 
 
 class Target(TypedDict):

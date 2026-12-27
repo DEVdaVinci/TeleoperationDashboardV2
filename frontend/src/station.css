@@ -182,3 +182,16 @@ main{padding-bottom:42px}
  .session-inner{padding:10px}
  .station .identity span{overflow-wrap:anywhere}
 }
+@media(max-width:759px){
+  .station .stage{aspect-ratio:auto;height:clamp(140px,24dvh,202px)}
+  .station .feed{aspect-ratio:auto;height:clamp(134px,24dvh,222px)}
+  .station .commands{position:sticky;top:3px;z-index:5;box-shadow:0 5px 16px #080e1499}
+  .station .heading{padding:10px 0}
+  .station .buttons button{padding:7px 9px}
+  .station .under b{margin-right:auto}
+}
+@media(min-width:760px) and (max-height:720px){
+  .station .commands{position:sticky;top:0;z-index:5}
+  .station .settings select,.station .settings button,.station .under button{font-size:12px}
+  .station .under,.station .settings{min-height:45px}
+}

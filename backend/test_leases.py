@@ -144,6 +144,11 @@ class LeaseTests(unittest.IsolatedAsyncioTestCase):
         await self.control.update(5, now_ms(), hand())
         await self.op.receive('{"action":"arm","seq":2}')
         ack = await self.message()
+        # The independent monitor can announce the hold before the action reply.
+        if ack["type"] == "state":
+            self.assertEqual(ack["state"], "HOLD")
+            ack = await self.message()
+        self.assertEqual(ack["type"], "ack")
         self.assertFalse(ack["ok"])
         self.assertEqual(ack["reason"], "stable_tracking_required")
         self.assertIsNone(self.sim.goal)
