@@ -28,6 +28,14 @@ When the 21 files already exist in a local model directory, `python tools/models
 
 The simulation estimates depth from apparent hand size. Keep the palm angle fairly constant for depth checks. Use **Inspect frame** to hold and inspect the same frame across views. The second row shows the measured tool pose, full requested pose, solver limits and six joint positions. Use the **?** control for movement instructions.
 
+## When motion looks stuck
+
+Read the banner next to the main button. **HOLD** means the service keeps the joints at their measured state. If the hand overlay moves while the arm remains held, use **Start following** or **Resume here** once stable. A robot with the flag **ARMED** accepts fresh targets. The reach-limit message and pose error explain when a request is outside the arm’s useful range. Start with 5–10 cm of lateral movement. Holding a hand stationary after pairing should leave the tool close to the pairing point.
+
+The robot and annotated camera share the workspace. **Hide landmarks** shows the clean mirror. **Inspect frame** pauses motion for a synchronized close look. In Chrome use Ctrl+0 to restore normal scale and Ctrl+minus to shrink if necessary. Use one ordinary tab. Close the previous connection via **Disconnect** before testing from another tab. A browser with a camera permission prompt can hold the operator slot until startup expires. Camera access is released on disconnect.
+
+Tracking pauses when identity is unclear. If both hands are visible, keep wrists apart. The orange arm trace can disappear while the hand remains usable. Wrist matching drives motion. When tracking is ready but the arm remains held, recentering with a deliberate start avoids a jump to the old target. **Translation scale** changes the size of XYZ movements. The default is 1×. Hold and Disconnect let you change side or reach safely.
+
 ## Capture and replay
 
 Recording starts only on **Record**. It saves matched source JPEGs, MuJoCo JPEGs and frame data inside a local named volume. The displayed operator view is mirrored. The saved camera frame is raw in orientation and JPEG-compressed. Audio is disabled. The CPU worker drops superseded input before inference.

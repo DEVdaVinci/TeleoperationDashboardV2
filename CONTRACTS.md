@@ -38,3 +38,9 @@ The host exposes Vite on 127.0.0.1:5173 and TURN on 127.0.0.1:3478 TCP. Vite pro
 ## Boundaries in the code
 
 The Python contract and synthetic fixtures are in [contracts.py](backend/contracts.py) and [test_contracts.py](backend/test_contracts.py). The React frame contract lives in [types.ts](frontend/src/types.ts). The fixture, lease, media, vision, physics, Django and history suites run against the same deployed dependencies and PostgreSQL. Operator command numbers belong to the browser, and simulator sequence numbers count RPCs including observations. A display can skip a sample if the receiver is behind. The recorder has its own queue, skip counter and index.
+
+## Limits at the application boundary
+
+The wrist in image space anchors at most 300 ms of single-hand association. It cannot initialize a reference during that interval. Short association bridges still require a detected, nearby hand with the requested label. A confirmed loss leaves the gate held. Arm can use the existing calibration if the operator deliberately chose manual reference mode. The main start and resume path takes a fresh hand pose before arming.
+
+Neutral-relative mapping uses the palm center near joint 9 and the longest palm span. At 1× the forward request is 2.6 mm per pixel of span change on the 960-wide reference grid. Up adds 0.72 mm per pixel of upward movement. Reach scales the delta by 0.5, 0.75 or 1. The requested XYZ workspace in meters is [0.08,0.41] × [−0.25,0.25] × [0.015,0.41]. A 0.46 translation blend precedes the 25 mm rate bound. Orientation uses a 0.33 blend, a 0.20 rad step cap and a 2.35 rad innovation gate. The gripper blends 0.55 of a normalized new request. These constants are in motion.py. The contract fixture is in backend/test_contracts.py.
