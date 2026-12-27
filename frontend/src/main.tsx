@@ -329,7 +329,7 @@ function App(){
                   {current?.observation.tracked?current.side+" tracked":current?"Searching":"Off"}
                 </b>
               </div>
-              <div className={mirror?"feed":"feed raw"}>{current?(overlay?<CameraMap sample={current}/>:<img alt={mirror?"Mirrored operator":"Operator"} src={current.camera}/>):
+              <div className={mirror?"feed":"feed raw"}>{current?(overlay?<CameraMap sample={current} mirror={mirror}/>:<img alt={mirror?"Mirrored operator":"Operator"} src={current.camera}/>):
                 <div className="standby"><svg width="38" height="38" viewBox="0 0 36 36" stroke="currentColor" fill="none" strokeWidth="1.7"><rect x="4" y="9" width="20" height="18" rx="4"/><path d="M24 15l8-4v14l-8-4"/></svg>
                   {online?phase==="Starting"?"Loading vision and robot…":"Waiting for video":"Camera off"}</div>}
                 {current && <span className="stage-label">{mirror?"MIRRORED":"RAW"} · {current.observation.hands} HANDS</span>}
@@ -380,7 +380,7 @@ function App(){
         <Metrics sample={current} ack={archive?undefined:rtt}/>
         <div className="heading"><h2>Frame inspection</h2><div className="identity">
           {current?"#"+current.frame+" · "+current.decoded_ms+" ms · command "+current.seq:"No samples"}</div></div>
-        <Inspection sample={current}/>
+        <Inspection sample={current} mirror={mirror}/>
         {current && <FrameDetails sample={current}/>}
       </>}
     </main>
