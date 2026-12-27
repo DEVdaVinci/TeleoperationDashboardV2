@@ -1,10 +1,12 @@
 """Synthetic contracts, with real physics and blank-camera checks when staged."""
 import unittest
+from unittest.mock import patch
+from threading import Event
 
 import cv2
 import numpy as np
 
-from contracts import valid_target
+from contracts import MAX_AGE, now_ms, valid_target
 from motion import MODEL_DIR, Mapper, Vision, match
 from robot import Robot
 from test_contracts import hand
@@ -93,12 +95,75 @@ class PhysicsTests(unittest.TestCase):
     def test_robot_jpeg_and_operator_view(self):
         data = self.robot.render()
         image = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
-        self.assertEqual(image.shape, (360, 560, 3))
+        self.assertEqual(image.shape, (288, 448, 3))
         self.assertGreater(image.std(), 10)
         self.assertGreater(self.robot.renderer.scene.camera[0].forward[0], .8)
         self.robot.apply(self.target | {"xyz_m": [.2, -.09, .18]})
         self.robot.step(.25)
         self.assertNotEqual(self.robot.render(), data)
+
+    def test_render_matches_detached_feedback(self):
+        measured, request = self.robot.state(), self.robot.request.copy()
+        jpeg = self.robot.render(measured, request)
+        self.robot.apply(self.target | {"xyz_m": [.2, -.09, .18]})
+        self.robot.step(.25)
+        self.assertEqual(jpeg, self.robot.render(measured, request))
+        self.assertNotEqual(jpeg, self.robot.render())
+
+    def test_watchdog_runs_during_blocked_render_and_pipe(self):
+        from simulator import run
+
+        robot = self.robot
+        expired = Event()
+        original_hold = robot.hold
+        commands = iter(["neutral", "arm", "observe", "arm", "observe", None])
+        boundaries = []
+        seq = 0
+
+        def signal_hold():
+            was_moving = not robot.held
+            original_hold()
+            if was_moving:
+                expired.set()
+
+        def verify_hold(stage):
+            if not expired.wait(MAX_AGE / 1000 + 1):
+                raise AssertionError("missed expiry during " + stage)
+            boundaries.append(stage)
+            expired.clear()
+
+        class SlowPipe:
+            def recv(self):
+                nonlocal seq
+                action = next(commands)
+                if action is None:
+                    return None
+                seq += 1
+                return dict(session="demo", stream="cam", action=action, calibration=1,
+                            seq=seq, frame=seq, decoded_ms=now_ms(), target=target,
+                            render=seq == 3)
+
+            def send(self, reply):
+                state, _ = reply
+                if seq == 4:
+                    verify_hold("pipe")
+
+            def close(self):
+                pass
+
+        def slow_render(state, request):
+            if state.get("applied_seq") == 2:
+                verify_hold("render")
+                # Snapshot and JPEG must still describe the same instant.
+                self.assertEqual(state["state"], "ARMED")
+                self.assertTrue(robot.held)
+            return b"jpeg"
+
+        target = self.target
+        with patch("robot.Robot", return_value=robot), patch.object(robot, "hold", signal_hold), \
+                patch.object(robot, "render", slow_render):
+            run(SlowPipe(), "demo", "cam")
+        self.assertEqual(boundaries, ["render", "pipe"])
 
     def test_blank_image_has_no_target(self):
         vision = Vision()

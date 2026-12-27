@@ -18,6 +18,12 @@ class Robot:
         self.data.qpos[:] = self.data.ctrl[:] = HOME
         mj.mj_forward(self.model, self.data)
         self.remaining = 0.
+        # Avoid offscreen multisampling and a separate shadow pass on llvmpipe.
+        self.model.vis.quality.offsamples = 0
+        self.model.vis.quality.shadowsize = 256
+        self.model.vis.global_.offwidth = 448
+        self.model.vis.global_.offheight = 288
+        self.view = mj.MjData(self.model)
         self.renderer = None
         self.camera = mj.MjvCamera()
         self.camera.lookat[:] = [.16, 0, .16]
@@ -95,13 +101,19 @@ class Robot:
                     position_error_mm=float(np.linalg.norm(position - self.request) * 1000),
                     rotation_error_deg=float(np.degrees(angular)), limited=self.limited)
 
-    def render(self):
+    def render(self, snapshot=None, request=None):
+        """Render from a detached joint sample on the GL context owner's thread."""
+        if snapshot is None:
+            snapshot, request = self.state(), self.request.copy()
+        self.view.qpos[:] = snapshot["joints_rad"]
+        mj.mj_forward(self.model, self.view)
         if self.renderer is None:
-            self.renderer = mj.Renderer(self.model, 360, 560)
-        self.renderer.update_scene(self.data, camera=self.camera)
+            self.renderer = mj.Renderer(self.model, 288, 448)
+        self.renderer.update_scene(self.view, camera=self.camera)
         scene = self.renderer.scene
-        for point, color, size in [(self.request, [1, .52, .08, .9], .012),
-                                   (self.pose(self.data)[0], [0, 1, .85, 1], .009)]:
+        scene.flags[mj.mjtRndFlag.mjRND_SHADOW] = False
+        for point, color, size in [(request, [1, .52, .08, .9], .012),
+                                   (self.pose(self.view)[0], [0, 1, .85, 1], .009)]:
             geom = scene.geoms[scene.ngeom]
             mj.mjv_initGeom(geom, mj.mjtGeom.mjGEOM_SPHERE, np.full(3, size), point,
                             np.eye(3).flatten(), np.array(color, np.float32))

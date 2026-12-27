@@ -1,5 +1,7 @@
 """Independent clock, fixed-step physics and bounded request/reply adapter."""
 from multiprocessing import get_context
+from queue import Empty, Queue
+from threading import Event, Thread
 
 from contracts import MAX_AGE, now_ms, rejection
 
@@ -75,40 +77,80 @@ class Interlock:
         return ""
 
 
+class Physics:
+    """One writer for the actuator state. One detached response per request."""
+    def __init__(self, robot, session, stream):
+        self.robot = robot
+        self.gate = Interlock(robot, session, stream)
+        # The parent issues one synchronous RPC at a time. Never build a queue
+        # of old movements or block the watchdog on the JPEG/pipe consumer.
+        self.commands = Queue(maxsize=1)
+        self.samples = Queue(maxsize=1)
+        self.finished = Event()
+        self.clock = Thread(target=self.run, name="so101-physics", daemon=True)
+
+    def run(self):
+        previous = now_ms()
+        try:
+            while not self.finished.is_set():
+                try:
+                    command = self.commands.get(timeout=.005)
+                except Empty:
+                    command = None
+                now = now_ms()
+                self.gate.tick(now)
+                self.robot.step(max(0, min(25, now - previous)) / 1000)
+                previous = max(previous, now)
+                if command is None:
+                    continue
+                rejected = ""
+                if command["action"] != "observe":
+                    rejected = self.gate.accept(command, now_ms())
+                self.gate.tick(now_ms())
+                if self.gate.state == "ARMED" and previous <= now:
+                    # Feedback includes one bounded actuator step, accounted for
+                    # against the next elapsed interval.
+                    self.robot.step(.005)
+                    previous += 5
+                state = self.robot.state()
+                state.update(state=self.gate.state, reason=self.gate.reason, rejected=rejected,
+                             applied_seq=self.gate.seq, measured_ms=now_ms())
+                self.samples.put_nowait((state, self.robot.request.copy()))
+        finally:
+            self.robot.hold()
+
+    def sample(self, command):
+        self.commands.put_nowait(command)
+        return self.samples.get(timeout=1)
+
+
 def run(pipe, session, stream):
     from robot import Robot
 
     robot = Robot()
-    gate = Interlock(robot, session, stream)
-    previous = now_ms()
+    physics = Physics(robot, session, stream)
     try:
-        pipe.send((robot.state(), robot.render()))
+        # The child main thread owns the GL context throughout its lifetime.
+        initial = robot.state()
+        pipe.send((initial, robot.render(initial, robot.request.copy())))
+        physics.clock.start()
         while True:
-            pending = pipe.poll(.005)
-            now = now_ms()
-            gate.tick(now)
-            robot.step(max(0, min(25, now - previous)) / 1000)
-            previous = max(now, previous)
-            if not pending:
-                continue
             command = pipe.recv()
             if command is None:
                 break
-            rejected = ""
-            if command["action"] != "observe":
-                rejected = gate.accept(command, now_ms())
-            # Sample feedback after the first bounded actuator step.
-            if gate.state == "ARMED":
-                robot.step(.005)
-                previous = now_ms() + 5
-            state = robot.state()
-            state.update(state=gate.state, reason=gate.reason, rejected=rejected,
-                         applied_seq=gate.seq, measured_ms=now_ms())
-            pipe.send((state, robot.render() if command.get("render") else None))
+            state, request = physics.sample(command)
+            image = None
+            if command.get("render"):
+                start = now_ms()
+                image = robot.render(state, request)
+                state["render_ms"] = now_ms() - start
+            pipe.send((state, image))
     except (EOFError, BrokenPipeError):
         pass
     finally:
-        robot.hold()
+        physics.finished.set()
+        if physics.clock.is_alive():
+            physics.clock.join()
         robot.close()
         pipe.close()
 
