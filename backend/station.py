@@ -217,7 +217,7 @@ class Operator(AsyncWebsocketConsumer):
         else:
             error = await self.control.action(action)
         ack = dict(type="ack", seq=seq, action=action, ok=not error, reason=error,
-                   frame=self.control.frame, applied_seq=self.control.robot.get("applied_seq"),
+                   frame=self.control.frame, applied_seq=self.control.robot.get("applied_seq", 0),
                    invert=self.control.mapper.invert.copy(), resume_required=self.control.resume_required,
                    state=self.control.robot["state"], ack_ms=now_ms() - started,
                    recording=self.recorder.status())
