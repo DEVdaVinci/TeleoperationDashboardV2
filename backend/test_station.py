@@ -124,6 +124,29 @@ class AccessTests(TransactionTestCase):
                 await first.send_json_to(dict(action=action, seq=seq))
                 ack = await first.receive_json_from()
                 self.assertEqual(ack["ok"], ok, ack)
+            flags = dict(x=True, y=False, z=True)
+            for invalid in (None, [], {}, {"x": True}, flags | {"w": False},
+                            flags | {"z": 1}, flags | {"y": "false"}, flags | {"x": None}):
+                await first.send_json_to(dict(action="directions", seq=5, invert=invalid))
+                self.assertFalse((await first.receive_json_from())["ok"])
+            for malformed in (dict(action="directions", seq=5), dict(action="arm", seq=5, invert=flags),
+                              dict(action="directions", seq=4, invert=flags)):
+                await first.send_json_to(malformed)
+                self.assertFalse((await first.receive_json_from())["ok"])
+            await first.send_json_to(dict(action="directions", seq=5, invert=flags))
+            ack = await first.receive_json_from()
+            self.assertTrue(ack["ok"], ack)
+            self.assertEqual(ack["invert"], flags)
+            self.assertEqual(ack["state"], "HOLD")
+            self.assertFalse(ack["resume_required"])
+            await first.send_json_to(dict(action="directions", seq=5, invert=dict.fromkeys("xyz", False)))
+            self.assertFalse((await first.receive_json_from())["ok"])
+            await first.send_json_to(dict(action="resume", seq=6))
+            self.assertEqual((await first.receive_json_from())["reason"], "preview_unavailable")
+            await first.send_json_to(dict(action="stop", seq=7))
+            ack = await first.receive_json_from()
+            self.assertEqual(ack["invert"], flags)
+            self.assertEqual(ack["state"], "STOPPED")
         finally:
             await first.disconnect(timeout=8)
 
