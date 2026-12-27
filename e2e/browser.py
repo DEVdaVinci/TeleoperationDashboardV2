@@ -124,10 +124,14 @@ class Run:
         result["armed"] = sum(f["state"] == "ARMED" for f in samples)
         result["ik_error_mm"] = describe([f["robot"]["position_error_mm"] for f in samples if f["state"] == "ARMED"])
         result["rotation_error_deg"] = describe([f["robot"]["rotation_error_deg"] for f in samples if f["state"] == "ARMED"])
-        for key in ("pose_ms", "sim_ms", "age_ms"):
+        for key in ("queue_ms", "pose_ms", "sim_ms", "render_ms", "age_ms"):
             result[key] = describe([f["timing"][key] for f in samples if f["timing"].get(key) is not None])
+        result["decode_to_measure_ms"] = describe([f["robot"]["measured_ms"]-f["decoded_ms"] for f in samples])
+        result["pose_to_measure_ms"] = describe([f["timing"]["sim_ms"] - f["timing"]["render_ms"] for f in samples if f["timing"].get("render_ms") is not None])
         matches = [f for f in samples if f["observation"]["tracked"]]
         if matches:
+            ambiguous = [f for f in matches if f["observation"]["label"] != f["side"]]
+            assert not ambiguous, "Selected hand changed"
             result["matched_side"] = sorted({f["observation"]["label"] for f in matches})
         print(json.dumps(result, indent=2))
 
@@ -137,9 +141,7 @@ class Run:
                        for f in self.frames[-4:])
 
         self.wait(lambda: tracked() and self.frames[-1]["stable"], "stable selected hand", 30)
-        self.command("Set neutral")
-        self.wait(lambda: tracked() and self.frames[-1].get("target"), "calibrated target")
-        self.command("Arm")
+        self.command("Start following")
         self.state("ARMED")
         self.page.wait_for_timeout(round(seconds * 1000))
         first_loss = next((i for i, f in enumerate(self.frames)
@@ -157,6 +159,9 @@ class Run:
         assert len(targets) >= 2
         joints = [f["robot"]["joints_rad"] for f in moving]
         assert any(abs(q - p) > .005 for row in joints for q, p in zip(row, joints[0]))
+        print("Measured joint ranges (rad)",
+              [round(max(column)-min(column), 3) for column in zip(*joints)])
+        print("Measured gripper range (rad)", min(q[5] for q in joints), max(q[5] for q in joints))
         print("Requested gripper range (rad)", min(t["gripper_rad"] for t in targets),
               max(t["gripper_rad"] for t in targets))
 
@@ -198,6 +203,16 @@ class Run:
         recording = self.acks[-1][0]["recording"]
         assert recording["state"] == "complete" and recording["frames"] >= 2
         self.recorded = recording["frames"]
+        assert recording["dropped"] == 0
+        self.click("Inspect frame")
+        self.wait(lambda: self.page.get_by_role("button", name="Return to live").first.is_visible(), "inspection")
+        old = self.page.get_by_test_id("frame").inner_text()
+        before = len(self.frames)
+        self.wait(lambda: len(self.frames) > before + 2, "live stream continues under frozen sample")
+        assert self.page.get_by_test_id("frame").inner_text() == old
+        self.page.get_by_role("button", name="Return to live", exact=True).first.click()
+        expect(self.page.get_by_test_id("frame")).not_to_have_text(old)
+        print("Synchronized inspection and return to live succeeded")
 
     def replay(self):
         self.click("Sessions")

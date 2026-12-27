@@ -42,7 +42,7 @@ export class Link {
             if(performance.now()-this.pong>4500) return this.fail("Station heartbeat lost")
             if(channel.readyState===1) channel.send(JSON.stringify({type:"tick"}))
           },400)
-          this.waiting=window.setTimeout(()=>this.fail("Camera permission or video timed out. Allow video and retry."),35000)
+          this.waiting=window.setTimeout(()=>this.fail("Camera permission or video timed out. Allow video and retry."),53000)
           const stream = this.preview = socket("preview/")
           stream.binaryType = "arraybuffer"
           stream.onopen = ()=>stream.send(JSON.stringify({token:data.preview}))
@@ -113,6 +113,7 @@ export class Link {
     if(this.control?.readyState!==WebSocket.OPEN) return
     this.pending.set(++this.seq,performance.now())
     this.control.send(JSON.stringify({action,seq:this.seq}))
+    return this.seq
   }
 
   private fail(text:string) {

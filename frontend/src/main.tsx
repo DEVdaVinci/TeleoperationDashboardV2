@@ -62,6 +62,8 @@ function App(){
   const [frozen,freeze]=useState<Sample|null>(null)
   const [stale,setStale]=useState(false)
   const link=useRef<Link|null>(null)
+  const pendingSeq=useRef<number|undefined>(undefined)
+  const inspectId=useRef(0)
   const video=useRef<HTMLVideoElement>(null)
   const timeout=useRef<number>(0)
   const online=phase!=="Offline"
@@ -76,7 +78,7 @@ function App(){
   useEffect(()=>{
     fetch("/api/health/").catch(()=>setNotice("Station unavailable"))
     const pause=()=>{if(document.hidden)link.current?.command("hold")}
-    const release=()=>link.current?.close()
+    const release=()=>disconnect()
     document.addEventListener("visibilitychange",pause)
     window.addEventListener("pagehide",release)
     return ()=>{
@@ -92,6 +94,8 @@ function App(){
     clearTimeout(timeout.current)
     setManual(false)
     setPaused("")
+    inspectId.current++
+    pendingSeq.current=undefined
     setPending(false)
     setState("HOLD")
     setPhase("Offline")
@@ -109,7 +113,7 @@ function App(){
     if(data.recording) setSummary(data.recording)
     if(ms!==undefined) setRtt(ms)
     if(data.type==="ack") {
-      setPending(false)
+      if(data.seq===pendingSeq.current) setPending(false)
       if(data.ok && data.action==="neutral") setManual(true)
       if(data.ok && ["arm","follow","reset","stop"].includes(data.action)){
         setManual(false)
@@ -149,8 +153,9 @@ function App(){
   }
 
   function command(action:string){
-    setPending(true)
-    link.current?.command(action)
+    pendingSeq.current=link.current?.command(action)
+    setPending(pendingSeq.current!==undefined)
+    inspectId.current++
     setNotice("")
     if(["follow","arm","reset","stop"].includes(action))freeze(null)
   }
@@ -160,6 +165,7 @@ function App(){
     if(!sample) return
     // Hold before inspecting. Copy the two local object URLs before they rotate.
     command("hold")
+    const version=inspectId.current
     const asData = (url:string)=>new Promise<string>((resolve,reject)=>{
       const reader=new FileReader()
       reader.onload=()=>resolve(String(reader.result))
@@ -168,7 +174,7 @@ function App(){
     })
     try {
       const [camera,robotImage]=await Promise.all([asData(sample.camera),asData(sample.robotImage)])
-      if(link.current) freeze({...sample,camera,robotImage})
+      if(link.current && version===inspectId.current) freeze({...sample,camera,robotImage})
     } catch {setNotice("Frame expired. Try again.")}
   }
 
@@ -176,7 +182,7 @@ function App(){
                               frozen:!!frozen,notice,manual,paused})
   const primary = armed ? "Hold" : manual ? "Arm" : calibrated ? "Resume here" : "Start following"
   const unavailable = !tracking || !!frozen || pending
-  const displayedState = archive||frozen ? current?.state : stale && armed ? "STALE" : state
+  const displayedState = archive ? current?.state : stale && armed ? "STALE" : state
   const operate = <section className={"panel commands "+(armed?"following":locked?"halted":"")}>
     <div className="guidance" role="status" aria-live="polite">
       <strong>{feedback.title}</strong>
@@ -250,7 +256,7 @@ function App(){
               <span><i className="dot on"/>Measured</span><span><i className="dot amber"/>Requested</span>
               <b>{current?current.robot.position_error_mm.toFixed(1)+" mm error":"—"}</b>
               {!archive && <button className="minor" disabled={!sample||locked} onClick={inspect}>
-                {frozen?"Return to live":"Inspect frame"}</button>}
+                {frozen?"Exit inspection":"Inspect frame"}</button>}
             </div>
           </section>
           <div className="column">

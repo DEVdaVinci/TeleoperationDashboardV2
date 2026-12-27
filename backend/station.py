@@ -227,14 +227,13 @@ class Operator(AsyncWebsocketConsumer):
         rejected, image = await control.update(frame, decoded_ms, obs)
         end = now_ms()
         robot = control.robot
-        if self.last_state != (robot["state"], robot["reason"]):
-            self.last_state = (robot["state"], robot["reason"])
-            await self.recorder.event(dict(type="state", state=robot["state"], reason=robot["reason"]))
         telemetry = dict(type="frame", session=self.session, stream=self.stream, side=self.side,
                          source=self.source, frame=frame, decoded_ms=decoded_ms,
                          observation=obs, calibration=control.calibration, neutral=control.neutral,
                          target=control.target, robot=robot, state=robot["state"],
-                         stable=control.stable() and control.frame > control.last_applied_frame if robot["state"] == "HOLD" else control.stable(), seq=control.seq, rejected=rejected,
+                         stable=control.stable() and (robot["state"] != "HOLD" or
+                                                       control.frame > control.last_applied_frame),
+                         seq=control.seq, rejected=rejected,
                          settings=dict(depth="approximate", side=self.side, source=self.source,
                                        gain=control.mapper.gain, max_age_ms=MAX_AGE),
                          timing=dict(pose_ms=pose_ms, queue_ms=start-decoded_ms,
@@ -242,6 +241,10 @@ class Operator(AsyncWebsocketConsumer):
                                      render_ms=robot.get("render_ms"),
                                      age_ms=end-decoded_ms, measured_ms=robot["measured_ms"]),
                          stats=stats, recording=self.recorder.status())
+        # Save state transitions for the same snapshot, before writing the joined sample.
+        if self.last_state != (robot["state"], robot["reason"]):
+            self.last_state = (robot["state"], robot["reason"])
+            await self.recorder.event(dict(type="state", state=robot["state"], reason=robot["reason"]))
         await self.recorder.sample(telemetry, camera, image)
         await self.emit(**telemetry)
         if self.preview:
