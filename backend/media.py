@@ -181,7 +181,7 @@ class Camera(AsyncJsonWebsocketConsumer):
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
         await self.error(reason)
-        await self.close(code=1011)
+        await self.close(code=4511)
 
     async def shutdown(self, *, disconnected=False):
         if self.closed:
