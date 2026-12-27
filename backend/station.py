@@ -1,0 +1,255 @@
+"""Single local ASGI station. Serialize changes here, offload inference and storage."""
+import asyncio
+import json
+import logging
+import secrets
+import struct
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import parse_qs
+from uuid import uuid4
+
+from channels.db import database_sync_to_async
+from channels.generic.websocket import AsyncWebsocketConsumer
+
+from contracts import ACTIONS, MAX_AGE, now_ms
+from control import Controller
+from history.service import open_session
+from simulator import Simulator
+
+log = logging.getLogger(__name__)
+active = None
+
+
+def claim(token, owner, role):
+    if not active or active.closing or owner != active.owner or not token:
+        return None
+    if type(token) is not str or not token.isascii():
+        return None
+    if secrets.compare_digest(active.tokens.get(role, ""), token):
+        del active.tokens[role]
+        return active
+    return None
+
+
+def claim_camera(token, owner):
+    return claim(token, owner, "camera")
+
+
+class Preview(AsyncWebsocketConsumer):
+    async def connect(self):
+        self.operator = None
+        self.pending = None
+        await self.accept()
+
+    async def receive(self, text_data=None, bytes_data=None):
+        try:
+            data = json.loads(text_data or "")
+            if not self.operator:
+                self.operator = claim(data["token"], self.scope["session"].session_key, "preview")
+                if not self.operator:
+                    raise ValueError
+                self.operator.preview = self
+            elif data["frame"] == self.pending:
+                self.pending = None
+            else:
+                raise ValueError
+        except (TypeError, ValueError, KeyError):
+            await self.close(4403)
+
+    async def publish(self, frame, camera, robot):
+        if self.pending is None:
+            self.pending = frame
+            header = json.dumps(dict(frame=frame, camera_bytes=len(camera))).encode()
+            await self.send(bytes_data=struct.pack(">I", len(header)) + header + camera + robot)
+
+    async def disconnect(self, code):
+        if self.operator and not self.operator.closing:
+            await self.operator.camera_lost()
+
+
+class Worker:
+    def __init__(self):
+        from motion import Vision
+        self.vision = Vision()
+        self.stamp = 0
+
+    def process(self, rgb, stamp, side):
+        import cv2
+        self.stamp = max(self.stamp + 1, stamp)
+        observation = self.vision.process(rgb, self.stamp, side)
+        elapsed = now_ms() - stamp
+        success, encoded = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR),
+                                        [cv2.IMWRITE_JPEG_QUALITY, 80])
+        if not success:
+            raise ValueError("Camera encoding failed")
+        return observation, encoded.tobytes(), elapsed
+
+
+class Operator(AsyncWebsocketConsumer):
+    async def __call__(self, scope, receive, send):
+        try:
+            return await super().__call__(scope, receive, send)
+        finally:
+            await self.release()
+
+    async def emit(self, **message):
+        await self.send(text_data=json.dumps(message, separators=(",", ":"), allow_nan=False))
+
+    async def connect(self):
+        global active
+        self.closing = False
+        self.owner = self.scope["session"].session_key
+        authorized = await database_sync_to_async(self.scope["session"].get)("operator")
+        query = parse_qs(self.scope["query_string"].decode("ascii", "replace"))
+        self.side = query.get("side", [""])[0]
+        self.source = query.get("source", [""])[0]
+        if (not self.owner or not authorized
+                or self.side not in ("Left", "Right") or self.source not in ("webcam", "clip")):
+            await self.close(4403)
+            return
+        await self.accept()
+        if active:
+            await self.emit(type="busy", reason="Another operator is connected")
+            await self.close(4409)
+            return
+        active = self
+        self.session, self.stream = str(uuid4()), str(uuid4())
+        self.tokens = {role: secrets.token_urlsafe(24) for role in ("camera", "preview")}
+        self.camera = self.preview = self.recorder = self.sim = self.worker = self.monitor = None
+        self.pool = ThreadPoolExecutor(max_workers=1)
+        self.client_seq = 0
+        self.started = now_ms()
+        self.last_state = None
+        try:
+            from motion import Mapper
+            self.recorder = await open_session(self.session, self.owner, self.side, self.source)
+            self.sim = Simulator(self.session, self.stream)
+            self.control = Controller(self.session, self.stream, self.sim, Mapper())
+            response, worker = await asyncio.gather(
+                asyncio.to_thread(self.sim.response, 35),
+                asyncio.get_running_loop().run_in_executor(self.pool, Worker),
+                return_exceptions=True)
+            if isinstance(worker, BaseException):
+                raise worker
+            self.worker = worker
+            if isinstance(response, BaseException):
+                raise response
+            robot, _ = response
+            self.control.robot.update(robot)
+            await self.emit(type="ready", session=self.session, stream=self.stream, **self.tokens)
+            self.control.last_tick = now_ms()
+            self.monitor = asyncio.create_task(self.watch())
+        except Exception:
+            log.exception("Station startup failed")
+            await self.emit(type="error", reason="Check model setup and simulator logs")
+            await self.close(1011)
+            await self.release()
+
+    async def watch(self):
+        while not self.closing:
+            await asyncio.sleep(.2)
+            if not self.sim.process.is_alive() or self.control.failed:
+                await self.emit(type="error", reason="Simulator unavailable")
+                await self.close(1011)
+                return
+            if now_ms() - self.control.last_tick > 3500:
+                await self.camera_lost()
+                return
+            if self.control.robot["state"] == "ARMED" and (
+                    now_ms() - self.control.decoded_ms > MAX_AGE or
+                    now_ms() - self.control.last_tick > 1500):
+                await self.control.action("hold", "lease_expired")
+                await self.emit(type="state", state=self.control.robot["state"],
+                                reason=self.control.robot["reason"])
+
+    async def receive(self, text_data=None, bytes_data=None):
+        started = now_ms()
+        try:
+            if not text_data or len(text_data) > 512:
+                raise ValueError
+            data = json.loads(text_data)
+            if data == {"type": "tick"}:
+                self.control.last_tick = now_ms()
+                await self.emit(type="pong")
+                return
+            seq, action = data["seq"], data["action"]
+            if (set(data) != {"action", "seq"} or action not in ACTIONS
+                    or type(seq) is not int or not self.client_seq < seq < 2**53):
+                raise ValueError
+        except (TypeError, ValueError, KeyError):
+            await self.emit(type="ack", ok=False, reason="invalid_or_duplicate")
+            return
+        self.client_seq = seq
+        if action in ("record", "finish"):
+            method = self.recorder.start if action == "record" else self.recorder.finish
+            error = "" if await method() else "recording_unavailable"
+        else:
+            error = await self.control.action(action)
+        ack = dict(type="ack", seq=seq, action=action, ok=not error, reason=error,
+                   state=self.control.robot["state"], ack_ms=now_ms() - started,
+                   recording=self.recorder.status())
+        await self.recorder.event(ack)
+        await self.emit(**ack)
+
+    async def process(self, frame, decoded_ms, rgb, stats):
+        start = now_ms()
+        obs, camera, _ = await asyncio.get_running_loop().run_in_executor(
+            self.pool, self.worker.process, rgb, decoded_ms, self.side)
+        pose_end = now_ms()
+        if self.closing:
+            return
+        control = self.control
+        rejected, image = await control.update(frame, decoded_ms, obs)
+        end = now_ms()
+        robot = control.robot
+        if self.last_state != (robot["state"], robot["reason"]):
+            self.last_state = (robot["state"], robot["reason"])
+            await self.recorder.event(dict(type="state", state=robot["state"], reason=robot["reason"]))
+        telemetry = dict(type="frame", session=self.session, stream=self.stream, side=self.side,
+                         source=self.source, frame=frame, decoded_ms=decoded_ms,
+                         observation=obs, calibration=control.calibration, neutral=control.neutral,
+                         target=control.target, robot=robot, state=robot["state"],
+                         stable=control.stable(), seq=control.seq, rejected=rejected,
+                         settings=dict(depth="approximate", side=self.side, source=self.source),
+                         timing=dict(pose_ms=pose_end-start, sim_ms=end-pose_end,
+                                     age_ms=end-decoded_ms, measured_ms=robot["measured_ms"]),
+                         stats=stats, recording=self.recorder.status())
+        await self.recorder.sample(telemetry, camera, image)
+        await self.emit(**telemetry)
+        if self.preview:
+            await self.preview.publish(frame, camera, image)
+
+    async def camera_lost(self):
+        if not self.closing:
+            await self.control.action("hold", "camera_lost")
+            await self.close(4408)
+
+    async def disconnect(self, code):
+        await self.release()
+
+    async def release(self):
+        global active
+        if active is not self or self.closing:
+            return
+        self.closing = True
+        if self.monitor:
+            self.monitor.cancel()
+            await asyncio.gather(self.monitor, return_exceptions=True)
+        cleanup = []
+        if self.camera:
+            cleanup.append(self.camera.shutdown())
+        if self.preview:
+            cleanup.append(self.preview.close())
+        if self.sim:
+            cleanup.append(asyncio.to_thread(self.sim.close))
+        if self.worker:
+            cleanup.append(asyncio.get_running_loop().run_in_executor(self.pool, self.worker.vision.close))
+        try:
+            for result in await asyncio.gather(*cleanup, return_exceptions=True):
+                if isinstance(result, BaseException):
+                    log.error("Shutdown failed: %s", result)
+        finally:
+            self.pool.shutdown(wait=False)
+            active = None
+            if self.recorder:
+                await self.recorder.close()
