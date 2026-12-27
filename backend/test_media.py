@@ -79,6 +79,31 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
         await ws.send_json_to({"type": "ping", "nonce": "probe"})
         self.assertEqual(await ws.receive_json_from(), {"type": "pong", "nonce": "probe"})
 
+
+    async def test_report_specific_failure_phase(self):
+        queue = LatestFrames()
+        with patch("media.now_ms", return_value=queue.started + 20_100):
+            self.assertIn("TURN", queue.failure("failed"))
+            self.assertIn("did not connect", queue.failure("connecting"))
+            self.assertIn("no frames decoded", queue.failure("connected"))
+            queue.last = queue.started + 20_050
+            self.assertIsNone(queue.failure("connected"))
+            queue.last = queue.started + 100
+            self.assertIn("stalled", queue.failure("connected"))
+
+    async def test_source_end_releases_stream_consumers(self):
+        await self.authenticate()
+        camera = self.owner.camera
+        camera.peer = SimpleNamespace(connectionState="connected", close=AsyncMock())
+        source = Generated()
+        source.stop()
+        camera.error = AsyncMock()
+        camera.close = AsyncMock()
+        async with asyncio.timeout(2):
+            await camera.stream(source)
+        camera.close.assert_awaited_once_with(code=1011)
+        self.assertIn("input ended", camera.error.await_args.args[0])
+
     async def test_overwrite_only_waiting_frame(self):
         source = Generated()
         queue = LatestFrames()
