@@ -18,7 +18,9 @@ class Controller:
         self.failed = False
 
     def stable(self):
-        return self.streak >= 3 and now_ms() - self.decoded_ms <= MAX_AGE
+        now = now_ms()
+        return (self.streak >= 3 and 0 <= now - self.decoded_ms <= MAX_AGE
+                and now - self.last_tick <= 1500)
 
     async def rpc(self, action, reason="", render=False):
         if self.failed:
@@ -36,6 +38,7 @@ class Controller:
 
     async def update(self, frame, decoded_ms, observation):
         async with self.lock:
+            self.target = None
             if frame <= self.frame or decoded_ms < self.decoded_ms:
                 self.streak = 0
                 return await self.rpc("hold", "duplicate", True)
@@ -43,9 +46,8 @@ class Controller:
                 self.streak = 0
             self.frame, self.decoded_ms = frame, decoded_ms
             self.observation = observation
-            self.target = None
             lost = ""
-            if now_ms() - decoded_ms > MAX_AGE:
+            if not 0 <= now_ms() - decoded_ms <= MAX_AGE:
                 lost = "expired"
             elif not observation["tracked"]:
                 lost = "tracking_lost"
