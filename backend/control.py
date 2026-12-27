@@ -17,6 +17,7 @@ class Controller:
         self.last_tick = now_ms()
         self.failed = False
         self.last_applied_frame = 0
+        self.resume_required = False
 
     def stable(self):
         now = now_ms()
@@ -82,8 +83,33 @@ class Controller:
                 return await self.rpc("target", render=True)
             return await self.rpc("observe", render=True)
 
+    async def directions(self, invert):
+        """Serialize validated direction changes with tracking and arm commands."""
+        async with self.lock:
+            if invert == self.mapper.invert:
+                return ""
+            self.target = None
+            if self.robot["state"] != "STOPPED":
+                error, _ = await self.rpc("hold", "directions_changed")
+                if error:
+                    return error
+            # No pre-change reference or queued arm may drive the new axes.
+            self.resume_required = self.resume_required or self.neutral is not None
+            self.neutral = None
+            self.streak = 0
+            self.mapper.invert = invert.copy()
+            return ""
+
     async def action(self, action, reason="operator"):
         async with self.lock:
+            if action == "reset" and self.robot["state"] != "STOPPED":
+                return "stop_required"
+            if action == "resume":
+                if not self.resume_required:
+                    return "resume_not_required"
+                action = "follow"
+            elif self.resume_required and action in ("follow", "neutral", "arm"):
+                return "resume_required"
             if action in ("neutral", "arm", "follow"):
                 if self.robot["state"] != "HOLD":
                     return "hold_required"
@@ -97,6 +123,15 @@ class Controller:
                                         center=self.mapper.center.tolist(), span_px=float(self.mapper.length),
                                         palm=self.mapper.neutral.tolist())
                     self.target = self.mapper.map(self.observation)
+                    if self.resume_required:
+                        # Hold latches measured joints. Start the jaw there too,
+                        # even if the operator changed pinch during the pause.
+                        measured = self.robot.get("joints_rad")
+                        jaw = measured[5] if measured is not None else self.robot["gripper_rad"]
+                        jaw = max(0., min(1.5, jaw))
+                        self.mapper.opening = jaw
+                        self.target.update(xyz_m=self.robot["xyz_m"], quat_xyzw=self.robot["quat_xyzw"],
+                                           gripper_rad=jaw)
                     if action == "follow":
                         error, _ = await self.rpc("neutral", reason)
                         if error:
@@ -106,6 +141,9 @@ class Controller:
                     return "neutral_required"
             if action in ("stop", "reset"):
                 self.neutral = self.target = None
+                self.resume_required = False
                 self.streak = 0
             error, _ = await self.rpc(action, reason)
+            if not error and action == "arm":
+                self.resume_required = False
             return error

@@ -1,3 +1,4 @@
+export type Invert = {x:boolean; y:boolean; z:boolean}
 export type Point = number[]
 export type Target = {xyz_m: Point; quat_xyzw: Point; gripper_rad: number}
 export type RecordingState = {
@@ -6,7 +7,7 @@ export type RecordingState = {
 }
 export type Sample = {
   type:"frame"; session:string; stream:string; frame:number; side:"Left"|"Right"
-  settings:{gain?:number; depth:string}; source:string; decoded_ms:number; seq:number; stable:boolean; calibration:number
+  settings:{gain?:number; depth:string; invert?:Invert}; resume_required?:boolean; source:string; decoded_ms:number; seq:number; stable:boolean; calibration:number
   neutral:unknown; target:Target|null; state:string; rejected:string
   observation:{
     association?:"wrist"|"continuity"|"none"; tracking_reason?:string
