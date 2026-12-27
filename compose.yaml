@@ -60,3 +60,8 @@ services:
 volumes:
   station-db:
   station-recordings:
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${TELEOP_SUBNET:-10.251.244.0/28}
