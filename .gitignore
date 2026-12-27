@@ -10,6 +10,7 @@ test-results/
 .trees/
 .local/
 assets/
+models/
 recordings/
 *.task
 *.stl

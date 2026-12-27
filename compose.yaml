@@ -1,0 +1,62 @@
+name: teleop-v2
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: station
+      POSTGRES_USER: station
+      POSTGRES_PASSWORD: ${TELEOP_DB_PASSWORD:-local-simulation}
+    volumes:
+      - station-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "station", "-d", "station"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+  api:
+    image: teleop-v2-api
+    build: ./backend
+    environment:
+      POSTGRES_PASSWORD: ${TELEOP_DB_PASSWORD:-local-simulation}
+      DJANGO_SECRET_KEY: ${TELEOP_SECRET:-localhost-development-only-please-override-for-other-environments}
+      TURN_PASSWORD: ${TURN_PASSWORD:-private-bridge}
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - ${MODEL_DIR:-./models}:/models:ro
+      - station-recordings:/recordings
+    command: sh -c "python manage.py migrate --noinput && exec daphne -b 0.0.0.0 -p 8000 asgi:application"
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/api/health/')"]
+      interval: 10s
+      timeout: 4s
+      retries: 12
+  turn:
+    image: coturn/coturn:4.18.0
+    command:
+      - -n
+      - --log-file=stdout
+      - --listening-port=3478
+      - --realm=teleop.local
+      - --lt-cred-mech
+      - --user=teleop:${TURN_PASSWORD:-private-bridge}
+      - --fingerprint
+      - --no-cli
+      - --no-tls
+      - --no-dtls
+      - --no-multicast-peers
+      - --min-port=49160
+      - --max-port=49200
+    ports:
+      - "127.0.0.1:3478:3478/tcp"
+  ui:
+    build: ./frontend
+    ports:
+      - "127.0.0.1:5173:5173"
+    depends_on:
+      api:
+        condition: service_healthy
+volumes:
+  station-db:
+  station-recordings:
