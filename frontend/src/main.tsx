@@ -77,6 +77,7 @@ function App(){
   }
 
   function frame(row:Sample){
+    if(row.stable) setNotice(last=>["tracking lost","lease expired","operator timeout"].includes(last)?"":last)
     setPhase("Connected")
     setSample(row)
     setState(row.state)
@@ -204,8 +205,8 @@ function App(){
                   <button onClick={()=>command(recording?"finish":"record")} disabled={!sample}>
                     {recording?"Finish":"Record"}</button>
                   <span>{summary?.reason?text(summary.reason):summary?.id?
-                    summary.state+" · "+summary.frames+" frames · "+size(summary.size_bytes):
-                    "Opt in to save both views and data"}</span>
+                    summary.state+" · "+summary.frames+" frames · "+size(summary.size_bytes)+" / "+size(summary.limit_bytes):
+                    "Record saves both views and data locally"}</span>
                 </div>}
               </div>
             </section>

@@ -17,7 +17,7 @@ export type Sample = {
     position_error_mm:number; rotation_error_deg:number; limited:boolean
     state:string; reason:string; rejected:string; applied_seq:number; measured_ms:number
   }
-  timing:{pose_ms:number; sim_ms:number; age_ms:number; measured_ms:number}
+  timing:{queue_ms:number; camera_ms:number; render_ms:number; pose_ms:number; sim_ms:number; age_ms:number; measured_ms:number}
   stats:{
     decoded_frames:number; dropped_waiting_frames:number; input_size:number[]
     last_frame_age_ms:number; decode_fps:number; pts_ms:number|null
