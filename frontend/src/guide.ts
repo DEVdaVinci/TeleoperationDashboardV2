@@ -1,9 +1,32 @@
-import type {Sample} from "./types"
+import type {Invert, Sample} from "./types"
+
+export const defaults:Invert = {x:false, y:false, z:false}
+const key = "relay.directions"
+
+export function sameDirections(a:Invert | undefined, b:Invert) {
+  return a?.x===b.x && a.y===b.y && a.z===b.z
+}
+
+export function loadDirections():Invert {
+  try {
+    const saved = JSON.parse(localStorage.getItem(key) || "null")
+    if (saved && typeof saved.x==="boolean" && typeof saved.y==="boolean" && typeof saved.z==="boolean") {
+      return {x:saved.x, y:saved.y, z:saved.z}
+    }
+  } catch { /* Private browsing can restrict storage. */ }
+  return defaults
+}
+
+export function saveDirections(value:Invert) {
+  try {localStorage.setItem(key,JSON.stringify(value))}
+  catch { /* The selected settings still apply to this page. */ }
+}
 
 export type Guide = {
   sample:Sample|null; side:string; phase:string; online:boolean; locked:boolean
   armed:boolean; stale:boolean; tracking:boolean; calibrated:boolean
   frozen:boolean; notice:string; manual:boolean; paused:string
+  changing?:boolean; changed?:string
 }
 
 function reason(key:string,side:string){
@@ -30,12 +53,18 @@ export function guidance(g:Guide) {
   if (!g.online) return g.notice ? step("Connection ended",g.notice) :
       step("Connect a camera","Select your hand, then click Connect. The robot starts held.")
   if (g.locked) return step("Stopped · motion locked","Reset to unlock. You’ll need a new hand reference.")
+  if (g.changing) return step("Updating movement directions","Waiting for the simulator to confirm Hold.")
   if (g.stale) return step("Video stalled · motion paused","Check the camera. Reconnect if the image stays frozen.")
   if (g.frozen) return step("Inspection paused motion","Return to live, then click Resume here to move.")
   if (g.phase==="Negotiating" && !g.sample) return step("Waiting for video","Allow the camera prompt. Close other apps using your webcam.")
   if (!g.sample) return step(g.phase==="Starting"?"Starting the simulator":"Connecting camera",
     "Keep this tab open. Allow camera access if your browser asks.")
   const obs=g.sample.observation
+  if (g.changed) {
+    const prompt = g.tracking ? "Resume here pairs this hand position with the held pose." :
+      obs.tracked ? "Keep your hand steady, then click Resume here." : "Show your "+g.side+" hand, then click Resume here."
+    return step("Hold · "+g.changed, prompt)
+  }
   if (g.armed && g.sample.robot.limited) return step("Following · reach limited","Move closer to neutral. Use Hold to pick a new starting point.")
   if (g.armed) return obs.association==="continuity" ?
     step("Following · wrist partly hidden","Show the wrist again to maintain tracking.") :

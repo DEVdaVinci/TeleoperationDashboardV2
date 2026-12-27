@@ -3,9 +3,10 @@ import {createRoot} from "react-dom/client"
 import "bootstrap/dist/css/bootstrap.min.css"
 import "./station.css"
 import {Link, type Message} from "./link"
-import type {Sample,RecordingState} from "./types"
+import Directions from "./Directions"
+import type {Invert,Sample,RecordingState} from "./types"
 import Inspection, {CameraMap} from "./Inspection"
-import {guidance} from "./guide"
+import {defaults, guidance, loadDirections, sameDirections, saveDirections} from "./guide"
 import Sessions from "./Sessions"
 
 const text = (reason:string) => reason.replaceAll("_"," ")
@@ -37,6 +38,8 @@ function FrameDetails({sample:s}:{sample:Sample}){
       <div><dt>Robot JPEG</dt><dd>{ms(timing.render_ms)}</dd></div>
       <div><dt>Robot response</dt><dd>{s.rejected||robot.reason||"Accepted"} · #{robot.applied_seq}</dd></div>
       <div><dt>Reach scale</dt><dd>{s.settings?.gain??1}× · depth estimate</dd></div>
+      <div><dt>Inverted axes</dt><dd>{Object.entries(s.settings?.invert??defaults)
+        .filter(([,value])=>value).map(([axis])=>axis.toUpperCase()).join(" · ")||"None"}</dd></div>
       <div><dt>Recorder skips</dt><dd>{s.recording.dropped}</dd></div>
     </dl>
   </details>
@@ -48,6 +51,10 @@ function App(){
   const [gain,setGain]=useState("1")
   const [file,setFile]=useState<File>()
   const [manual,setManual]=useState(false)
+  const [mirror,setMirror]=useState(true)
+  const [invert,setInvert]=useState(loadDirections)
+  const [changed,setChanged]=useState("")
+  const [changing,setChanging]=useState(false)
   const [overlay,setOverlay]=useState(true)
   const [help,setHelp]=useState(false)
   const [paused,setPaused]=useState("")
@@ -63,6 +70,8 @@ function App(){
   const [stale,setStale]=useState(false)
   const link=useRef<Link|null>(null)
   const pendingSeq=useRef<number|undefined>(undefined)
+  const directionRequest=useRef<{seq:number; expected:Invert; note:string; timer:number}|null>(null)
+  const minimumSeq=useRef(0)
   const inspectId=useRef(0)
   const video=useRef<HTMLVideoElement>(null)
   const timeout=useRef<number>(0)
@@ -71,7 +80,7 @@ function App(){
   const current=frozen ?? sample
   const locked=state==="STOPPED"
   const armed=state==="ARMED"
-  const tracking=!!sample?.stable && !stale && phase==="Connected"
+  const tracking=!!sample?.stable && sample.seq>=minimumSeq.current && !changing && !stale && phase==="Connected"
   const calibrated=!!sample?.neutral && !locked
   const recording=!!summary?.recording
 
@@ -92,6 +101,11 @@ function App(){
     link.current?.close()
     link.current=null
     clearTimeout(timeout.current)
+    clearTimeout(directionRequest.current?.timer)
+    directionRequest.current=null
+    minimumSeq.current=0
+    setChanging(false)
+    setChanged("")
     setManual(false)
     setPaused("")
     inspectId.current++
@@ -107,17 +121,58 @@ function App(){
     setRtt(undefined)
   }
 
+  function applyDirections(next:Invert, note:string){
+    const seq=link.current?.command("directions",next)
+    const failure="Direction change unconfirmed. Reconnect before moving."
+    if(seq===undefined) return disconnect(failure)
+    setChanging(true)
+    const timer=window.setTimeout(()=>disconnect(failure),2500)
+    directionRequest.current={seq,expected:next,note,timer}
+  }
+
+  function changeDirection(axis:keyof Invert){
+    const next={...invert,[axis]:!invert[axis]}
+    if(online) {
+      const note=axis.toUpperCase()+" direction "+(next[axis]?"inverted":"restored")
+      applyDirections(next,note)
+    } else {
+      setInvert(next)
+      saveDirections(next)
+    }
+  }
+
   function status(data:Message,ms?:number){
-    if(data.type==="ready") setPhase("Negotiating")
+    if(data.type==="ready") {
+      setPhase("Negotiating")
+      if(!sameDirections(invert,defaults)) applyDirections(invert,"Saved directions applied")
+    }
     if(data.state) setState(data.state)
     if(data.recording) setSummary(data.recording)
     if(ms!==undefined) setRtt(ms)
     if(data.type==="ack") {
+      // Preview images arrive over a separate socket. An older frame must
+      // never restore a previous Follow state or a stale hand reference.
+      if(data.applied_seq!=null) minimumSeq.current=Math.max(minimumSeq.current,data.applied_seq)
       if(data.seq===pendingSeq.current) setPending(false)
+      const request=directionRequest.current
+      if(request && data.seq===request.seq) {
+        if(!data.ok || data.action!=="directions" || data.state!=="HOLD" ||
+            data.applied_seq==null || !sameDirections(data.invert,request.expected)){
+          return disconnect("Directions could not be verified. Reconnect before moving.")
+        }
+        clearTimeout(request.timer)
+        directionRequest.current=null
+        setChanging(false)
+        setManual(false)
+        setChanged(data.resume_required?request.note:"")
+        setInvert(request.expected)
+        saveDirections(request.expected)
+      }
       if(data.ok && data.action==="neutral") setManual(true)
-      if(data.ok && ["arm","follow","reset","stop"].includes(data.action)){
+      if(data.ok && ["arm","follow","resume","reset","stop"].includes(data.action)){
         setManual(false)
         setPaused("")
+        setChanged("")
       }
       if(data.ok && data.action==="hold")setPaused("operator")
       setNotice(data.ok?"":data.reason==="stable_tracking_required"?"Tracking changed. Keep your palm still and try again.":text(data.reason))
@@ -126,7 +181,7 @@ function App(){
   }
 
   function frame(row:Sample){
-
+    if(row.seq<minimumSeq.current) return
     setPhase("Connected")
     if(row.state==="HOLD" && row.neutral && row.robot.reason!=="ready" && row.robot.reason) {
       setPaused(previous=>previous==="tracking_lost"?previous:row.robot.reason)
@@ -153,11 +208,12 @@ function App(){
   }
 
   function command(action:string){
+    if(directionRequest.current && ["neutral","follow","resume","arm"].includes(action)) return
     pendingSeq.current=link.current?.command(action)
     setPending(pendingSeq.current!==undefined)
     inspectId.current++
     setNotice("")
-    if(["follow","arm","reset","stop"].includes(action))freeze(null)
+    if(["follow","resume","arm","reset","stop"].includes(action))freeze(null)
   }
 
   async function inspect(){
@@ -179,8 +235,8 @@ function App(){
   }
 
   const feedback = guidance({sample,side,phase,online,locked,armed,stale,tracking,calibrated,
-                              frozen:!!frozen,notice,manual,paused})
-  const primary = armed ? "Hold" : manual ? "Arm" : calibrated ? "Resume here" : "Start following"
+                              frozen:!!frozen,notice,manual,paused,changing,changed})
+  const primary = changing ? "Applying…" : armed ? "Hold" : changed ? "Resume here" : manual ? "Arm" : calibrated ? "Resume here" : "Start following"
   const unavailable = !tracking || !!frozen || pending
   const displayedState = archive ? current?.state : stale && armed ? "STALE" : state
   const operate = <section className={"panel commands "+(armed?"following":locked?"halted":"")}>
@@ -191,15 +247,15 @@ function App(){
     <div className="buttons">
       {locked ? <button className="primary" onClick={()=>command("reset")}>Reset</button> :
         frozen ? <button className="primary" onClick={inspect}>Return to live</button> :
-        <button className="primary" disabled={armed?false:unavailable}
-            onClick={()=>command(armed?"hold":manual?"arm":"follow")}>{primary}</button>}
+        <button className="primary" disabled={changing || (!armed && unavailable)}
+            onClick={()=>command(armed?"hold":changed?"resume":manual?"arm":"follow")}>{primary}</button>}
       <button className="danger" onClick={()=>command("stop")} disabled={!online}>Stop</button>
       <button className="why" aria-expanded={help} aria-label="How to operate" onClick={()=>setHelp(!help)}>?</button>
     </div>
   </section>
   const reference = <div className="neutral">
-    <button disabled={!tracking||locked||armed||!!frozen||pending} onClick={()=>command("neutral")}>Set neutral</button>
-    <span>{manual?"Reference saved. Arm to follow from this hand position.":"Optional · pair your hand with the current tool pose while held."}</span>
+    <button disabled={!tracking||locked||armed||!!frozen||pending||!!changed} onClick={()=>command("neutral")}>Set neutral</button>
+    <span>{changed?"Resume here sets a fresh reference at the held pose.":manual?"Reference saved. Arm to follow from this hand position.":"Optional · pair your hand with the current tool pose while held."}</span>
   </div>
 
   return <div className={"station "+(!archive&&online?"operating":"")}>
@@ -229,9 +285,11 @@ function App(){
             <button className="minor" onClick={()=>setHelp(false)}>Close</button>
             <h2>How to move the arm</h2>
             <ol>
-              <li>Choose your own left or right hand and click Connect. The camera is mirrored. Keep the wrist and fingers of that hand visible. The elbow is optional.</li>
+              <li>Choose your own left or right hand and click Connect. Mirror preview changes the camera display only. Keep the wrist and fingers of that hand visible. The elbow is optional.</li>
               <li>Open your hand in a comfortable position. Start following pairs it with the robot’s measured pose and arms motion. You can begin at any comfortable angle.</li>
               <li>Move laterally, lift or reach toward the lens. Rotate your wrist. Pinch thumb to index to close the gripper. Depth uses apparent palm size, so rotation affects it.</li>
+              <li>Movement directions apply to both hands. By default, reaching toward your webcam moves the tool forward, away from the robot camera. Your right moves the robot right. Lifting your hand raises the tool.</li>
+              <li>Invert reverses one movement axis and pauses following. Keep your hand still and click Resume here when ready. Wrist rotation and grip stay the same.</li>
               <li>Hold pauses the arm. After Hold or tracking loss, keep your hand still and press Resume here. This creates a new hand reference at the held pose.</li>
               <li>Set neutral lets you preview a reference while held. Arm starts from that saved reference. Stop latches. Reset unlocks the controls and clears calibration.</li>
               <li>Inspect frame holds the robot and freezes all panels. Return to live, then explicitly resume. Disconnect releases the camera and closes the session.</li>
@@ -250,7 +308,7 @@ function App(){
                 <span>Grip {Math.round((current.robot.joints_rad[5]??0)*180/Math.PI)}°</span>
                 <meter min="0" max="1.45" value={current.robot.joints_rad[5]??0} aria-label="Gripper opening"/>
               </div>}
-              <div className="axis"><span>+Z ↑</span><span>+Y ←</span></div>
+              <div className="axis"><span>+X forward</span><span>+Y ←</span><span>+Z ↑</span></div>
             </div>
             <div className="under">
               <span><i className="dot on"/>Measured</span><span><i className="dot amber"/>Requested</span>
@@ -262,15 +320,19 @@ function App(){
           <div className="column">
             <section className="panel input">
               <div className="cap"><h2>Camera</h2>
-                <span>{(current?.source??source)==="webcam"?"Webcam":"Test · local clip"}</span>
+                <span className="source-name">{(current?.source??source)==="webcam"?"Webcam":"Test · local clip"}</span>
+                {!archive && <label className="mirror-control">
+                  <input type="checkbox" checked={mirror} onChange={()=>setMirror(!mirror)}/>
+                  Mirror preview
+                </label>}
                 <b className={"track "+(current?.observation.tracked?"ok":"")}>
                   {current?.observation.tracked?current.side+" tracked":current?"Searching":"Off"}
                 </b>
               </div>
-              <div className="feed">{current?(overlay?<CameraMap sample={current}/>:<img alt="Mirrored operator" src={current.camera}/>):
+              <div className={mirror?"feed":"feed raw"}>{current?(overlay?<CameraMap sample={current}/>:<img alt={mirror?"Mirrored operator":"Operator"} src={current.camera}/>):
                 <div className="standby"><svg width="38" height="38" viewBox="0 0 36 36" stroke="currentColor" fill="none" strokeWidth="1.7"><rect x="4" y="9" width="20" height="18" rx="4"/><path d="M24 15l8-4v14l-8-4"/></svg>
                   {online?phase==="Starting"?"Loading vision and robot…":"Waiting for video":"Camera off"}</div>}
-                {current && <span className="stage-label">MIRRORED · {current.observation.hands} HANDS</span>}
+                {current && <span className="stage-label">{mirror?"MIRRORED":"RAW"} · {current.observation.hands} HANDS</span>}
               </div>
               {!archive && <div className="settings">
                 {!online && <>
@@ -297,6 +359,8 @@ function App(){
             </section>
           </div>
         </div>
+        {!archive && <Directions invert={invert} onChange={changeDirection}
+          disabled={changing||pending||locked||!!frozen||(online&&phase!=="Connected")}/>}
         <section className="panel session-info">
           <div className="session-inner">
             <div className="roles">{["Operator","Camera","Vision","Simulator"].map((r,i)=>
