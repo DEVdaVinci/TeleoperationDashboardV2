@@ -17,7 +17,7 @@ export default function Directions({invert, disabled, onChange}: Props) {
   return <section className="panel directions" aria-labelledby="directions-title">
     <div className="direction-intro">
       <h2 id="directions-title">Movement directions</h2>
-      <span>Changing an axis pauses motion.</span>
+      <span>Edits pause following until you resume.</span>
     </div>
     {movement.map(({axis, pair, hand, robot, positive})=>{
       const reversed = invert[axis]

@@ -24,17 +24,17 @@ function skeleton(points: XY[]) {
   </>
 }
 
-export function CameraMap({sample}: {sample: Sample}) {
+export function CameraMap({sample, mirror}: {sample: Sample; mirror: boolean}) {
   const {arm, uv, aspect} = sample.observation
   const height = 400 * aspect
-  const mirror = ([x, y]: Point): XY => [400 * (1 - x), height * y]
+  const pixel = ([x, y]: Point): XY => [400 * (mirror ? 1 - x : x), height * y]
   return <svg viewBox={`0 0 400 ${height}`} role="img" aria-label="Camera, arm and hand">
-    {sample.camera && <image href={sample.camera} transform="translate(400 0) scale(-1 1)"
+    {sample.camera && <image href={sample.camera} transform={mirror ? "translate(400 0) scale(-1 1)" : undefined}
       width={400} height={height} preserveAspectRatio="none" opacity={.77}/>}
-    {arm.length > 0 && trace(arm.map(mirror), orange, 'arm')}
-    {arm.map((point, i) => <circle key={i} cx={mirror(point)[0]} cy={mirror(point)[1]}
+    {arm.length > 0 && trace(arm.map(pixel), orange, 'arm')}
+    {arm.map((point, i) => <circle key={i} cx={pixel(point)[0]} cy={pixel(point)[1]}
       r={4} fill={orange} stroke="#131a23"/>)}
-    {skeleton(uv.map(mirror))}
+    {skeleton(uv.map(pixel))}
   </svg>
 }
 
@@ -110,13 +110,13 @@ function PoseReadout({sample}: {sample: Sample | null}) {
   </section>
 }
 
-export default function Inspection({sample}: {sample: Sample | null}) {
+export default function Inspection({sample, mirror}: {sample: Sample | null; mirror: boolean}) {
   const obs = sample?.observation
   return <div className="inspect">
     <div className="inspect-views">
       <section>
         <h3>Landmarks <span>{sample ? 'Frame ' + sample.frame : '2D'}</span></h3>
-        <div className="inspect-view">{sample && <CameraMap sample={sample}/>}</div>
+        <div className="inspect-view">{sample && <CameraMap sample={sample} mirror={mirror}/>}</div>
         <p>{obs?.tracked ? sample?.side + ' hand' : 'Awaiting hand'} · {obs?.hands ?? 0} detected</p>
       </section>
       <section>
