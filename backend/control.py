@@ -102,6 +102,8 @@ class Controller:
 
     async def action(self, action, reason="operator"):
         async with self.lock:
+            if action == "reset" and self.robot["state"] != "STOPPED":
+                return "stop_required"
             if action == "resume":
                 if not self.resume_required:
                     return "resume_not_required"

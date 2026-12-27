@@ -1,7 +1,8 @@
 import {capture} from "./capture"
-import type {Sample, RecordingState} from "./types"
+import type {Invert, Sample, RecordingState} from "./types"
 
 export type Message = {type:string; state:string; reason:string; action:string; seq:number;
+  invert?:Invert; resume_required?:boolean; applied_seq?:number;
   ok:boolean; recording:RecordingState; camera:string; preview:string; session:string}
 
 function socket(path:string) {
@@ -109,10 +110,10 @@ export class Link {
     }
   }
 
-  command(action:string) {
+  command(action:string, invert?:Invert) {
     if(this.control?.readyState!==WebSocket.OPEN) return
     this.pending.set(++this.seq,performance.now())
-    this.control.send(JSON.stringify({action,seq:this.seq}))
+    this.control.send(JSON.stringify({action,seq:this.seq,invert}))
     return this.seq
   }
 
