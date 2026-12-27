@@ -348,8 +348,17 @@ def main():
                 subprocess.run(["docker", "compose", "restart", "api"], check=True, cwd=root)
                 subprocess.run(["docker", "compose", "up", "-d", "--wait", "--no-recreate", "api"],
                                check=True, cwd=root)
-            page.reload()
-            run.replay()
+            # Preserve the browser's owner cookie but discard all tab memory
+            # and cached frames. Playback must come from the persisted tracks.
+            fresh_page = context.new_page()
+            saved = Run(fresh_page)
+            saved.recorded = run.recorded
+            page.close()
+            fresh_page.goto(args.url, wait_until="networkidle")
+            saved.replay()
+            assert not saved.errors, saved.errors
+            assert not saved.frames, "Replay recomputed live motion"
+            fresh_page.close()
             print("Reconnects verified: 3")
         assert not run.errors, run.errors
         browser.close()
