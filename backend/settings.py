@@ -7,7 +7,7 @@ ROOT_URLCONF = "urls"
 ASGI_APPLICATION = "asgi.application"
 INSTALLED_APPS = [
     "django.contrib.auth", "django.contrib.contenttypes", "django.contrib.sessions",
-    "rest_framework", "channels",
+    "rest_framework", "channels", "history",
 ]
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",

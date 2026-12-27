@@ -2,7 +2,7 @@ Django==6.0.6
 djangorestframework==3.17.1
 channels[daphne]==4.3.2
 psycopg[binary]==3.3.3
-aiortc==1.14.0
+aiortc==1.18.0
 av==16.1.0
 numpy==2.2.6
 mediapipe==0.10.32

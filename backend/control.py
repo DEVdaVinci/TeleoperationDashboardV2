@@ -1,0 +1,92 @@
+"""Only the controller constructs targets. The browser supplies actions, never poses."""
+import asyncio
+
+from contracts import MAX_AGE, now_ms, valid_target
+
+
+class Controller:
+    def __init__(self, session, stream, simulator, mapper):
+        self.session = session
+        self.stream = stream
+        self.sim = simulator
+        self.mapper = mapper
+        self.lock = asyncio.Lock()
+        self.seq = self.calibration = self.streak = self.frame = self.decoded_ms = 0
+        self.neutral = self.observation = self.target = None
+        self.robot = dict(state="HOLD", reason="initializing")
+        self.last_tick = now_ms()
+        self.failed = False
+
+    def stable(self):
+        return self.streak >= 3 and now_ms() - self.decoded_ms <= MAX_AGE
+
+    async def rpc(self, action, reason="", render=False):
+        if self.failed:
+            raise ConnectionError("Simulator offline")
+        self.seq += 1
+        command = dict(session=self.session, stream=self.stream, action=action, reason=reason,
+                       calibration=self.calibration, seq=self.seq, frame=self.frame,
+                       decoded_ms=self.decoded_ms, target=self.target, render=render)
+        try:
+            self.robot, image = await asyncio.to_thread(self.sim.request, command)
+        except BaseException:
+            self.failed = True
+            raise
+        return self.robot["rejected"], image
+
+    async def update(self, frame, decoded_ms, observation):
+        async with self.lock:
+            if frame <= self.frame or decoded_ms < self.decoded_ms:
+                self.streak = 0
+                return await self.rpc("hold", "duplicate", True)
+            if decoded_ms - self.decoded_ms > MAX_AGE:
+                self.streak = 0
+            self.frame, self.decoded_ms = frame, decoded_ms
+            self.observation = observation
+            self.target = None
+            lost = ""
+            if now_ms() - decoded_ms > MAX_AGE:
+                lost = "expired"
+            elif not observation["tracked"]:
+                lost = "tracking_lost"
+            elif now_ms() - self.last_tick > 1500:
+                lost = "operator_timeout"
+            if lost:
+                self.streak = 0
+                return await self.rpc("hold", lost, True)
+            self.streak += 1
+            if self.neutral:
+                try:
+                    self.target = self.mapper.map(observation)
+                    if not valid_target(self.target):
+                        raise ValueError
+                except ValueError:
+                    self.streak = 0
+                    self.target = None
+                    return await self.rpc("hold", "invalid_target", True)
+            if self.robot["state"] == "ARMED":
+                return await self.rpc("target", render=True)
+            return await self.rpc("observe", render=True)
+
+    async def action(self, action, reason="operator"):
+        async with self.lock:
+            if action in ("neutral", "arm"):
+                if self.robot["state"] != "HOLD":
+                    return "hold_required"
+                if not self.stable():
+                    return "stable_tracking_required"
+                if action == "neutral":
+                    self.mapper.calibrate(self.observation, self.robot["xyz_m"], self.robot["quat_xyzw"])
+                    self.calibration += 1
+                    self.neutral = dict(frame=self.frame, xyz_m=self.robot["xyz_m"],
+                                        quat_xyzw=self.robot["quat_xyzw"],
+                                        center=self.mapper.center.tolist(), span_px=float(self.mapper.length),
+                                        palm=self.mapper.neutral.tolist())
+                    self.target = self.mapper.map(self.observation)
+                elif not self.neutral:
+                    return "neutral_required"
+            if action in ("stop", "reset"):
+                self.neutral = self.target = None
+                self.streak = 0
+            error, _ = await self.rpc(action, reason)
+            return error
