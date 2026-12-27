@@ -225,6 +225,7 @@ class Mapper:
 
     def __init__(self, gain=1.0):
         self.gain = gain
+        self.invert = {"x": False, "y": False, "z": False}
         self.origin = None
 
     def calibrate(self, obs: Observation, xyz_m, quat_xyzw):
@@ -247,6 +248,12 @@ class Mapper:
         world = np.asarray(obs["world"])
         dx, dy = pix[9] - self.center
         delta = np.array([.0026 * (span(pix) - self.length), .00048 * dx, -.00072 * dy])
+        # Raw camera coordinates: approaching increases span (+X), moving
+        # right decreases image x (-Y), and moving up decreases image y (+Z).
+        # The mirrored preview never enters this translation mapping.
+        for index, axis in enumerate("xyz"):
+            if self.invert[axis]:
+                delta[index] *= -1
         # Keep the full workspace request visible. IK reports unreachable poses.
         goal = np.clip(self.origin + self.gain * delta, [.08, -.25, .015], [.41, .25, .41])
         self.position += np.clip(.46 * (goal - self.position), -.025, .025)
