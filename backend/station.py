@@ -76,13 +76,14 @@ class Worker:
     def process(self, rgb, stamp, side):
         import cv2
         self.stamp = max(self.stamp + 1, stamp)
+        inference_start = now_ms()
         observation = self.vision.process(rgb, self.stamp, side)
-        elapsed = now_ms() - stamp
+        pose_ms = now_ms() - inference_start
         success, encoded = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR),
                                         [cv2.IMWRITE_JPEG_QUALITY, 80])
         if not success:
             raise ValueError("Camera encoding failed")
-        return observation, encoded.tobytes(), elapsed
+        return observation, encoded.tobytes(), pose_ms
 
 
 class Operator(AsyncWebsocketConsumer):
@@ -97,7 +98,7 @@ class Operator(AsyncWebsocketConsumer):
 
     async def connect(self):
         global active
-        self.closing = False
+        self.closing = self.lost = False
         self.owner = self.scope["session"].session_key
         authorized = await database_sync_to_async(self.scope["session"].get)("operator")
         query = parse_qs(self.scope["query_string"].decode("ascii", "replace"))
@@ -108,6 +109,11 @@ class Operator(AsyncWebsocketConsumer):
             await self.close(4403)
             return
         await self.accept()
+        # A tab can reconnect while the old owner is finalizing a recording.
+        for _ in range(30):
+            if not active or not active.closing:
+                break
+            await asyncio.sleep(.1)
         if active:
             await self.emit(type="busy", reason="Another operator is connected")
             await self.close(4409)
@@ -193,7 +199,7 @@ class Operator(AsyncWebsocketConsumer):
 
     async def process(self, frame, decoded_ms, rgb, stats):
         start = now_ms()
-        obs, camera, _ = await asyncio.get_running_loop().run_in_executor(
+        obs, camera, pose_ms = await asyncio.get_running_loop().run_in_executor(
             self.pool, self.worker.process, rgb, decoded_ms, self.side)
         pose_end = now_ms()
         if self.closing:
@@ -211,7 +217,9 @@ class Operator(AsyncWebsocketConsumer):
                          target=control.target, robot=robot, state=robot["state"],
                          stable=control.stable(), seq=control.seq, rejected=rejected,
                          settings=dict(depth="approximate", side=self.side, source=self.source),
-                         timing=dict(pose_ms=pose_end-start, sim_ms=end-pose_end,
+                         timing=dict(pose_ms=pose_ms, queue_ms=start-decoded_ms,
+                                     camera_ms=max(0,pose_end-start-pose_ms), sim_ms=end-pose_end,
+                                     render_ms=robot.get("render_ms"),
                                      age_ms=end-decoded_ms, measured_ms=robot["measured_ms"]),
                          stats=stats, recording=self.recorder.status())
         await self.recorder.sample(telemetry, camera, image)
@@ -220,7 +228,7 @@ class Operator(AsyncWebsocketConsumer):
             await self.preview.publish(frame, camera, image)
 
     async def camera_lost(self):
-        if self.closing or getattr(self, "lost", False):
+        if self.closing or self.lost:
             return
         self.lost = True
         try:

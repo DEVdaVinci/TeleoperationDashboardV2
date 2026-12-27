@@ -105,6 +105,32 @@ class AccessTests(TransactionTestCase):
         finally:
             await first.disconnect(timeout=8)
 
+    def test_dead_process_then_new_owner(self):
+        self.client.get("/api/health/")
+        cookie = self.client.cookies.output(header="").strip().split(";")[0].encode()
+        async_to_sync(self.reconnect)(cookie)
+
+    async def reconnect(self, cookie):
+        import station
+        first = self.socket(cookie)
+        await first.connect(timeout=10)
+        ready = await first.receive_json_from(timeout=40)
+        failed_station = station.active
+        failed_station.sim.process.terminate()
+        failed_station.sim.process.join(3)
+        self.assertEqual((await first.receive_json_from(timeout=4))["type"], "error")
+        await first.disconnect(timeout=10)
+        self.assertIsNone(station.active)
+        other = self.socket(cookie)
+        await other.connect(timeout=10)
+        try:
+            replacement = await other.receive_json_from(timeout=40)
+            self.assertNotEqual(ready["session"], replacement["session"])
+            self.assertIsNone(station.claim_camera(ready["camera"], station.active.owner))
+            self.assertEqual(station.active.control.robot["state"], "HOLD")
+        finally:
+            await other.disconnect(timeout=10)
+
     def test_offline_teardown(self):
         self.client.get("/api/health/")
         cookie = self.client.cookies.output(header="").strip().split(";")[0].encode()
