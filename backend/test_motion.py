@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 
 from contracts import MAX_AGE, now_ms, valid_target
-from motion import MODEL_DIR, Mapper, Vision, match
+from motion import MODEL_DIR, Mapper, Vision, WristLock, match
 from robot import Robot
 from test_contracts import hand
 
@@ -64,6 +64,70 @@ class MappingTests(unittest.TestCase):
         self.assertEqual(match(arm, both, .5625), 1)
         self.assertIsNone(match(arm, [[.53, .5], [.48, .5]], .5625))
         self.assertIsNone(match(arm, [[.8, .3]], .5625))
+
+
+class AssociationTests(unittest.TestCase):
+    def setUp(self):
+        self.lock = WristLock()
+        self.arm = hand()["arm"]
+
+    def select(self, stamp, arm=None, wrists=None, labels=None, side="Right", opposite=None):
+        return self.lock.select(self.arm if arm is None else arm, opposite,
+                                [[.5, .5]] if wrists is None else wrists,
+                                [(side, .97)] if labels is None else labels, side, .5625, stamp)
+
+    def test_cropped_elbow_and_shoulder_keep_wrist_match(self):
+        cropped = [[.5, 1.1, 0., .1], [.3, 1.4, 0., .1], self.arm[2]]
+        for side in ("Left", "Right"):
+            self.assertEqual(self.select(1, arm=cropped, side=side), (0, "wrist"))
+            self.assertEqual(self.select(2, arm=cropped, side=side,
+                                         wrists=[[.61, .5]])[1], "wrist_far")
+            self.assertEqual(self.select(3, arm=cropped, side=side,
+                                         labels=[(side, .7)])[1], "low_confidence")
+
+    def test_short_continuity_does_not_renew_itself(self):
+        for side in ("Left", "Right"):
+            self.assertEqual(self.select(0, arm=[], side=side), (None, "body_missing"))
+            self.assertEqual(self.select(10, side=side), (0, "wrist"))
+            self.assertEqual(self.select(110, arm=[], side=side), (0, "continuity"))
+            hidden = self.arm[:2] + [[.45, .43, 0., .2]]
+            self.assertEqual(self.select(310, arm=hidden, side=side), (0, "continuity"))
+            self.assertEqual(self.select(311, arm=[], side=side), (None, "stale"))
+            self.assertEqual(self.select(315, arm=[], side=side), (None, "body_missing"))
+
+    def test_continuity_requires_confident_anchor_and_monotonic_stamp(self):
+        self.assertEqual(self.select(100, labels=[("Right", .65)]), (0, "wrist"))
+        self.assertEqual(self.select(150, arm=[]), (None, "body_missing"))
+        self.assertEqual(self.select(200), (0, "wrist"))
+        self.assertEqual(self.select(200, arm=[]), (None, "stale"))
+
+    def test_ambiguity_and_loss_clear_the_anchor(self):
+        for changes, reason in [
+            (dict(wrists=[]), "hand_missing"),
+            (dict(wrists=[[.51, .52], [.10, .52]], labels=[("Right", .95), ("Left", .95)]),
+             "ambiguous"),
+            (dict(opposite=[.47, .51, 0., .93]), "ambiguous"),
+            (dict(labels=[("Left", .99)]), "hand_conflict"),
+            (dict(labels=[("Right", .89)]), "low_confidence"),
+            (dict(side="Left"), "body_missing"),
+            (dict(wrists=[[.57, .5]]), "wrist_far"),
+            (dict(wrists=[[float("nan"), .5]]), "invalid_landmarks"),
+        ]:
+            with self.subTest(reason=reason):
+                self.assertEqual(self.select(100), (0, "wrist"))
+                self.assertEqual(self.select(200, arm=[], **changes), (None, reason))
+                self.assertEqual(self.select(250, arm=[]), (None, "body_missing"))
+
+    def test_distinct_and_crossed_hands(self):
+        both = [[.1, .6], [.49, .5]]
+        labels = [("Left", .96), ("Right", .93)]
+        self.assertEqual(self.select(1, wrists=both, labels=labels), (1, "wrist"))
+        self.assertEqual(self.select(2, wrists=both, labels=labels[::-1]), (None, "hand_conflict"))
+        self.assertEqual(self.select(3, wrists=both, labels=[labels[1]]*2), (None, "ambiguous"))
+        self.assertEqual(self.select(4, opposite=[.49, .5, 0, .8]), (None, "ambiguous"))
+        self.assertEqual(self.select(5, opposite=[.41, .5, 0, .8]), (0, "wrist"))
+        self.assertEqual(self.select(6, wrists=[[.48, .5], [.52, .5]], labels=labels),
+                         (None, "ambiguous"))
 
 
 @unittest.skipUnless((MODEL_DIR / "so101.xml").exists(), "stage models first")

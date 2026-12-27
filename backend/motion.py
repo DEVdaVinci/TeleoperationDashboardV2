@@ -44,15 +44,87 @@ def rotation_vector(matrix):
     return vector
 
 
+def in_frame(point):
+    return all(0 <= value <= 1 for value in point[:2])
+
+
+def wrist_distance(a, b, aspect):
+    return np.hypot(a[0] - b[0], (a[1] - b[1]) * aspect)
+
+
 def match(arm, wrists, aspect):
-    """Raw image wrist proximity, including ambiguous and wrong-side rejection."""
-    if not wrists or min(arm[2][3], arm[0][3]) < .4:
+    """Only the selected pose wrist is required to associate a raw-camera hand."""
+    if not wrists or not arm or not in_frame(arm[2]) or arm[2][3] < .4:
         return None
-    distances = np.linalg.norm((np.asarray(wrists) - arm[2][:2]) * [1., aspect], axis=1)
+    distances = np.array([wrist_distance(w, arm[2], aspect) for w in wrists])
     index = int(np.argmin(distances))
     if not distances[index] < .16 or np.count_nonzero(distances < distances[index] + .025) > 1:
         return None
     return index
+
+
+class WristLock:
+    """Bridge brief pose failures with current hand measurements, never an old pose."""
+
+    def __init__(self):
+        self.confirmed = None
+
+    def select(self, arm, opposite, wrists, labels, side, aspect, stamp):
+        # Consume the anchor. Restore it only for an accepted association, so
+        # any loss, conflict or ambiguity forces a fresh wrist match.
+        previous, self.confirmed = self.confirmed, None
+        if not wrists:
+            return None, "hand_missing"
+        if not np.isfinite(wrists).all():
+            return None, "invalid_landmarks"
+
+        visible = bool(arm and arm[2][3] >= .4)
+        cropped = not arm or arm[0][3] < .4 or not in_frame(arm[0])
+        if visible:
+            if not in_frame(arm[2]):
+                return None, "wrist_hidden"
+            index = match(arm, wrists, aspect)
+            if index is None:
+                near = any(wrist_distance(w, arm[2], aspect) < .16 for w in wrists)
+                return None, "ambiguous" if near else "wrist_far"
+            if cropped and wrist_distance(wrists[index], arm[2], aspect) > .08:
+                return None, "wrist_far"
+        else:
+            if previous is None or previous[0] != side:
+                return None, "wrist_hidden" if arm else "body_missing"
+            if not 0 < stamp - previous[1] <= 300:
+                return None, "stale"
+            if len(wrists) != 1:
+                return None, "ambiguous"
+            index = 0
+            if wrist_distance(wrists[index], previous[2], aspect) > .06:
+                return None, "wrist_far"
+
+        wrist = wrists[index]
+        if not in_frame(wrist):
+            return None, "hand_outside"
+        label, confidence = labels[index]
+        if label != side:
+            return None, "hand_conflict"
+        if any(i != index and other[0] == side for i, other in enumerate(labels)):
+            return None, "ambiguous"
+        if opposite:
+            # When two wrists are visible, require a clear winner by the same
+            # margin as the hand-to-pose match. Without that evidence the
+            # entire opposite wrist neighborhood is excluded.
+            distance = wrist_distance(wrist, opposite, aspect)
+            if not visible and distance < .16:
+                return None, "ambiguous"
+            if visible and opposite[3] >= .4 and distance < wrist_distance(wrist, arm[2], aspect) + .025:
+                return None, "ambiguous"
+        if not np.isfinite(confidence) or ((cropped or not visible) and confidence < .9):
+            return None, "low_confidence"
+        if not visible:
+            self.confirmed = previous
+            return index, "continuity"
+        if confidence >= .9:
+            self.confirmed = (side, stamp, wrist)
+        return index, "wrist"
 
 
 class Vision:
@@ -61,6 +133,7 @@ class Vision:
     def __init__(self):
         import mediapipe as mp
 
+        self.lock = WristLock()
         self.mp = mp
         vision = mp.tasks.vision
         self.hand = vision.HandLandmarker.create_from_options(vision.HandLandmarkerOptions(
@@ -89,15 +162,28 @@ class Vision:
         hands = self.hand.detect_for_video(image, timestamp_ms)
         body = self.pose.detect_for_video(image, timestamp_ms)
         result = dict(tracked=False, arm=[], uv=[], world=[], hands=len(hands.hand_landmarks),
-                      label=None, local=[], camera=[], depth_mode="approximate", aspect=aspect)
-        if not body.pose_landmarks:
-            return result
-        start = 12 if side == "Right" else 11
-        arm = [[p.x, p.y, p.z, p.visibility] for p in body.pose_landmarks[0][start:17:2]]
-        result["arm"] = arm
+                      label=None, local=[], camera=[], depth_mode="approximate", aspect=aspect,
+                      association="none", tracking_reason="")
+        opposite = None
+        if body.pose_landmarks:
+            start = 12 if side == "Right" else 11
+            points = body.pose_landmarks[0]
+            arm = [[p.x, p.y, p.z, p.visibility] for p in points[start:17:2]]
+            other = points[27 - start]
+            opposite = [other.x, other.y, other.z, other.visibility]
+            if not np.isfinite(arm).all() or not np.isfinite(opposite).all():
+                self.lock.confirmed = None
+                result["tracking_reason"] = "invalid_landmarks"
+                return result
+            result["arm"] = arm
         wrists = [[hand[0].x, hand[0].y] for hand in hands.hand_landmarks]
-        index = match(arm, wrists, aspect)
+        labels = [(entry[0].category_name, entry[0].score) for entry in hands.handedness]
+        index, reason = self.lock.select(result["arm"], opposite, wrists, labels,
+                                         side, aspect, timestamp_ms)
         if index is None:
+            if len(labels) == 1:
+                result["label"] = labels[0][0]
+            result["tracking_reason"] = reason
             return result
 
         def xyz(landmarks):
@@ -105,13 +191,16 @@ class Vision:
 
         uv = xyz(hands.hand_landmarks[index])
         world = xyz(hands.hand_world_landmarks[index])
-        result["label"] = hands.handedness[index][0].category_name
-        if result["label"] != side or not np.isfinite(world).all() or not np.isfinite(uv).all():
-            return result
+        result["label"] = labels[index][0]
         try:
+            if not np.isfinite(world).all() or not np.isfinite(uv).all():
+                raise ValueError
             palm(world)
         except ValueError:
+            self.lock.confirmed = None
+            result["tracking_reason"] = "invalid_landmarks"
             return result
+        result["association"] = reason
         # Camera coordinates are an estimate at 65.6% image-width focal length.
         # Wrist-relative landmarks stay separate from this translation.
         local = world - world[0]
