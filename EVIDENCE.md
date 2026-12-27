@@ -1,5 +1,21 @@
 # Acceptance evidence
 
+## Movement directions
+
+Chrome exercised fresh estimation on two local, prerecorded hand clips. Only the test input looped. The right-hand run returned 175 joined frames (95 tracked, 11 with both hands visible) at 4.18 processed frames/s. The left-hand run returned 141 joined frames (99 tracked, 17 with both hands visible) at 4.10 processed frames/s. The two runs used the CPU containers, isolated test operator and local relay described below. The camera was not used. Private inputs had recording and screenshots disabled.
+
+- Each run checked defaults, X, Y, Z and X+Z against displacement from the fresh hand reference in raw decoded landmarks. The browser checked the sign of each meaningful translation step against the clipped request. The step counts by mask for X/Y/Z were 9/9/9, 3/3/3, 3/3/3, 2/2/2 and 3/3/3 for Right and 9/9/9, 3/3/3, 3/4/4, 2/2/2 and 3/3/3 for Left. Those counts concern requests. Separate MuJoCo tests measured tool motion.
+- Twelve edits across the two runs received Hold acknowledgments. With tracking stable again, no command target was present until a deliberate **Resume here**. Each edit named the changed axis. Each preview flip left the motion command count unchanged.
+- The CPU simulation ran 96 comparisons (2 hand geometries × 8 masks × 3 axes × 2 directions). Each signed displacement exceeded 2 mm relative to a simultaneous-length stationary simulation. An initial displaced-pose regression exposed a 0.02594 rad actuator goal shift from inverse kinematics. Preserving measured joints on exact held-pose requests fixed this. The regression checks all six goals and the first 5 ms control step after a changed hand pose and pinch during Hold.
+- Live confirmation on the updated build remains with the operator. Hand size is a depth cue. Tilting or curling the hand can change the inferred approach even without translation.
+
+Run one case at a time on an unoccupied station. Use a tracked section of each local fixture.
+
+```powershell
+python e2e/browser.py --clip $RightFixture --side Right --offset 17 --directions
+python e2e/browser.py --clip $LeftFixture --side Left --offset 12 --directions
+```
+
 ## What moved
 
 In the operator-assisted physical webcam trial, the original right-hand UI received 2,031 decoded frames at 960×540 and processed 1,029. There were 664 selected-hand matches and eight frames with two detections. The operator set neutral, armed twice and returned to Hold twice during tracking loss. Across 21 armed samples the measured joint ranges, in joint order, were 0.150, 1.104, 0.658, 0.127, 0.068 and 1.148 radians. Motion reached simulated actuators. This trial predates the new controls and occlusion handling.

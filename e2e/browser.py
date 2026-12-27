@@ -338,13 +338,21 @@ class Run:
             second.close()
         n = len(self.frames)
         self.wait(lambda: len(self.frames) >= n + 2, "synthetic camera continuing")
+        invert = self.page.get_by_role("checkbox", name=re.compile("^Invert Y "))
+        expect(invert).not_to_be_checked()
+        # The checkbox waits for the controller's ACK before changing state.
+        invert.click()
+        self.wait(lambda: self.frames[-1]["settings"]["invert"]["y"], "Y applied while held")
+        expect(invert).to_be_checked()
         self.command("Stop")
+        expect(invert).to_be_disabled()
         self.state("STOPPED")
         stopped = len(self.frames)
         self.wait(lambda: len(self.frames) >= stopped + 3, "latched stop")
         assert all(f["state"] == "STOPPED" for f in self.frames[stopped+1:])
         self.command("Reset")
         self.state("HOLD")
+        expect(invert).to_be_checked()
         self.command("Record")
         n = len(self.frames)
         self.wait(lambda: len(self.frames) >= n + 12, "recording")
@@ -353,7 +361,10 @@ class Run:
         assert recording["state"] == "complete" and recording["frames"] >= 2
         self.recorded = recording["frames"]
         assert recording["dropped"] == 0
+        invert.click()
+        self.wait(lambda: not self.frames[-1]["settings"]["invert"]["y"], "Y restored")
         self.click("Inspect frame")
+        expect(invert).to_be_disabled()
         self.wait(lambda: self.page.get_by_role("button", name="Return to live").first.is_visible(), "inspection")
         old = self.page.get_by_test_id("frame").inner_text()
         before = len(self.frames)
@@ -382,7 +393,9 @@ class Run:
         expect(slider).to_have_attribute("max", str(self.recorded - 1))
         self.click("Next")
         expect(slider).to_have_value("1")
-        print("Saved samples advanced and seeking succeeded")
+        # Live settings are now clear. Replay must use the saved flags.
+        expect(self.page.locator("dt", has_text="Inverted axes").locator("..").locator("dd")).to_have_text("Y")
+        print("Persisted Y inversion, playback and seeking succeeded")
 
 
 def main():
@@ -456,8 +469,14 @@ def main():
             if args.screenshots:
                 directory = Path(__file__).resolve().parents[1] / ".local"
                 directory.mkdir(exist_ok=True)
-                for width in (1440, 390):
-                    page.set_viewport_size({"width": width, "height": 960})
+                for width, height in ((1440, 960), (1366, 768), (390, 844)):
+                    page.set_viewport_size({"width": width, "height": height})
+                    # Absolutely positioned images must not collapse their flex parent.
+                    for view in (".stage", ".feed"):
+                        region = page.locator(view).bounding_box()
+                        assert region and region["height"] >= 120, (width, view, region)
+                    bounds = page.locator(".directions").bounding_box()
+                    assert bounds and (width < 760 or bounds["y"] + bounds["height"] <= height), bounds
                     page.screenshot(path=directory / f"dashboard-{width}.png", full_page=True)
                     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                 page.set_viewport_size({"width": 1440, "height": 960})
@@ -466,8 +485,13 @@ def main():
         # Let ASGI release the previous single-operator lease and join the CPU child.
         page.wait_for_timeout(2200)
         if not args.clip:
+            invert = page.get_by_role("checkbox", name=re.compile("^Invert X "))
+            invert.check()
+            page.reload()
+            expect(invert).to_be_checked()
             for _ in range(3):
                 run.connect(args.side, None)
+                assert run.frames[-1]["settings"]["invert"] == dict(x=True, y=False, z=False)
                 run.click("Disconnect")
                 page.wait_for_timeout(2200)
                 expect(page.get_by_role("button", name="Connect", exact=True)).to_be_enabled()
