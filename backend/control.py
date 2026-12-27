@@ -102,11 +102,15 @@ class Controller:
 
     async def action(self, action, reason="operator"):
         async with self.lock:
+            if action == "resume":
+                if not self.resume_required:
+                    return "resume_not_required"
+                action = "follow"
+            elif self.resume_required and action in ("follow", "neutral", "arm"):
+                return "resume_required"
             if action in ("neutral", "arm", "follow"):
                 if self.robot["state"] != "HOLD":
                     return "hold_required"
-                if self.resume_required and action != "follow":
-                    return "resume_required"
                 if self.frame <= self.last_applied_frame or not self.stable():
                     return "stable_tracking_required"
                 if action in ("neutral", "follow"):

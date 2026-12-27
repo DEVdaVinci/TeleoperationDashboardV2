@@ -57,15 +57,16 @@ class DirectionHoldTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.c.neutral)
         self.assertTrue(self.c.resume_required)
         await self.track(2)
-        self.assertEqual(await self.c.action("follow"), "stable_tracking_required")
+        self.assertEqual(await self.c.action("resume"), "stable_tracking_required")
         await self.c.directions(self.default)
         await self.track(3)
         self.assertTrue(self.c.resume_required)
         self.assertIsNone(self.sim.goal)
-        for action in ("neutral", "arm"):
+        for action in ("neutral", "arm", "follow"):
             self.assertEqual(await self.c.action(action), "resume_required")
-        self.assertEqual(await self.c.action("follow"), "")
+        self.assertEqual(await self.c.action("resume"), "")
         self.assertFalse(self.c.resume_required)
+        self.assertEqual(await self.c.action("resume"), "resume_not_required")
         self.assertEqual(self.sim.goal, self.sim.pose)
         self.assertEqual(self.c.mapper.opening, .25)
 
