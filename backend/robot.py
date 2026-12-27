@@ -83,6 +83,16 @@ class Robot:
             raise ValueError("invalid target")
         self.request = np.array(target["xyz_m"])
         self.orientation = matrix_from_xyzw(target["quat_xyzw"])
+        if self.held:
+            # Applying the measured pose during re-pairing must be an exact
+            # no-op for the arm. The IK home prior can move even a perfect fit.
+            position, rotation = self.pose(self.data)
+            if (np.allclose(self.request, position, rtol=0., atol=1e-9)
+                    and np.allclose(self.orientation, rotation, rtol=0., atol=1e-9)):
+                self.goal = self.data.qpos.copy()
+                self.goal[5] = target["gripper_rad"]
+                self.held = False
+                return
         trial, residual = self.solve(self.goal, .055)
         self.limited = bool(residual > .038)
         if self.limited:
