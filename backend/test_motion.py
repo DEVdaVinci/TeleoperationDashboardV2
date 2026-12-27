@@ -1,0 +1,109 @@
+"""Synthetic contracts, with real physics and blank-camera checks when staged."""
+import unittest
+
+import cv2
+import numpy as np
+
+from contracts import valid_target
+from motion import MODEL_DIR, Mapper, Vision, match
+from robot import Robot
+from test_contracts import hand
+
+
+class MappingTests(unittest.TestCase):
+    def setUp(self):
+        self.mapper = Mapper()
+        self.neutral = [.28, 0., .13]
+        self.mapper.calibrate(hand(), self.neutral, [0, 0, 0, 1])
+
+    def test_neutral_pinch_release(self):
+        result = self.mapper.map(hand())
+        np.testing.assert_allclose(result["xyz_m"], self.neutral)
+        self.assertAlmostEqual(result["gripper_rad"], .725)
+        obs = hand()
+        obs["world"][8] = obs["world"][4]
+        self.assertLess(self.mapper.map(obs)["gripper_rad"], .5)
+        obs["world"][8] = [.11, 0., 0.]
+        self.assertGreater(self.mapper.map(obs)["gripper_rad"], .8)
+
+    def test_both_sides_use_raw_axes(self):
+        for side in ("Left", "Right"):
+            obs = hand()
+            obs["label"] = side
+            self.mapper.calibrate(obs, self.neutral, [0, 0, 0, 1])
+            for p in obs["uv"]:
+                p[0] -= .1
+                p[1] -= .1
+            moved = self.mapper.map(obs)
+            np.testing.assert_allclose(moved["xyz_m"], [.28, -.04608 * .46, .13 + .03888 * .46])
+            obs["uv"][9][1] -= .02
+            self.assertGreater(self.mapper.map(obs)["xyz_m"][0], .28)
+
+    def test_rotation_and_missing(self):
+        obs = hand()
+        obs["world"] = [[-y, x, z] for x, y, z in obs["world"]]
+        turned = self.mapper.map(obs)
+        self.assertTrue(valid_target(turned))
+        self.assertGreater(abs(turned["quat_xyzw"][0]), .05)
+        with self.assertRaises(ValueError):
+            self.mapper.map(obs | dict(tracked=False))
+
+    def test_distinguish_wrists_and_reject_ambiguity(self):
+        arm = hand()["arm"]
+        both = [[.2, .51], [.52, .52]]
+        self.assertEqual(match(arm, both, .5625), 1)
+        self.assertIsNone(match(arm, [[.53, .5], [.48, .5]], .5625))
+        self.assertIsNone(match(arm, [[.8, .3]], .5625))
+
+
+@unittest.skipUnless((MODEL_DIR / "so101.xml").exists(), "stage models first")
+class PhysicsTests(unittest.TestCase):
+    def setUp(self):
+        self.robot = Robot()
+        self.addCleanup(self.robot.close)
+        self.start = self.robot.state()
+        self.target = {k: self.start[k] for k in ("xyz_m", "quat_xyzw")}
+        self.target["gripper_rad"] = 1.35
+
+    def test_measured_motion_and_hold(self):
+        self.robot.apply(self.target | {"xyz_m": [.24, -.075, .19]})
+        self.robot.step(.075)
+        feedback = self.robot.state()
+        self.assertLess(feedback["xyz_m"][1], -.005)
+        self.assertGreater(feedback["joints_rad"][5], .66)
+        self.robot.hold()
+        self.robot.step(.2)
+        np.testing.assert_allclose(self.robot.state()["controls_rad"], feedback["joints_rad"])
+        with self.assertRaises(ValueError):
+            self.robot.apply(self.target | {"gripper_rad": 4})
+        self.assertTrue(self.robot.held)
+
+    def test_unreachable_target_preserved_and_limited(self):
+        target = self.target | {"xyz_m": [.46, -.21, .4]}
+        self.robot.apply(target)
+        self.robot.step(.5)
+        feedback = self.robot.state()
+        self.assertTrue(feedback["limited"])
+        np.testing.assert_allclose(self.robot.request, target["xyz_m"])
+        self.assertGreater(feedback["position_error_mm"], 38)
+        q = np.array(feedback["controls_rad"])
+        bounds = self.robot.model.jnt_range
+        self.assertTrue(np.all((q >= bounds[:, 0]) & (q <= bounds[:, 1])))
+
+    def test_robot_jpeg_and_operator_view(self):
+        data = self.robot.render()
+        image = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+        self.assertEqual(image.shape, (360, 560, 3))
+        self.assertGreater(image.std(), 10)
+        self.assertGreater(self.robot.renderer.scene.camera[0].forward[0], .8)
+        self.robot.apply(self.target | {"xyz_m": [.2, -.09, .18]})
+        self.robot.step(.25)
+        self.assertNotEqual(self.robot.render(), data)
+
+    def test_blank_image_has_no_target(self):
+        vision = Vision()
+        self.addCleanup(vision.close)
+        for stamp, side in enumerate(["Left", "Right"]):
+            obs = vision.process(np.zeros((360, 640, 3), np.uint8), stamp + 1, side)
+            self.assertFalse(obs["tracked"])
+            self.assertEqual(obs["uv"], [])
