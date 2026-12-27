@@ -34,6 +34,18 @@ class Fixture:
 
 
 class OperatorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_future_decode_and_expired_operator(self):
+        control = Controller("demo", "cam", Fixture(), Mapper())
+        await control.update(1, now_ms()+1500, hand())
+        self.assertEqual(control.robot["reason"], "expired")
+        self.assertFalse(control.stable())
+        other = Controller("demo", "cam", Fixture(), Mapper())
+        for frame in range(1, 4):
+            await other.update(frame, now_ms(), hand())
+        other.last_tick = now_ms() - 1600
+        self.assertFalse(other.stable())
+        self.assertEqual(await other.action("neutral"), "stable_tracking_required")
+
     async def test_reacquisition(self):
         fake = Fixture()
         control = Controller("demo", "cam", fake, Mapper())

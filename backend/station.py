@@ -220,12 +220,21 @@ class Operator(AsyncWebsocketConsumer):
             await self.preview.publish(frame, camera, image)
 
     async def camera_lost(self):
-        if not self.closing:
+        if self.closing or getattr(self, "lost", False):
+            return
+        self.lost = True
+        try:
             await self.control.action("hold", "camera_lost")
+        finally:
             await self.close(4408)
 
     async def disconnect(self, code):
         await self.release()
+
+    async def close_simulator(self):
+        async with self.control.lock:
+            self.control.failed = True
+            await asyncio.to_thread(self.sim.close)
 
     async def release(self):
         global active
@@ -233,7 +242,7 @@ class Operator(AsyncWebsocketConsumer):
             return
         self.closing = True
         if self.monitor:
-            self.monitor.cancel()
+            # Let an in-flight simulator exchange drain before closing the pipe.
             await asyncio.gather(self.monitor, return_exceptions=True)
         cleanup = []
         if self.camera:
@@ -241,7 +250,7 @@ class Operator(AsyncWebsocketConsumer):
         if self.preview:
             cleanup.append(self.preview.close())
         if self.sim:
-            cleanup.append(asyncio.to_thread(self.sim.close))
+            cleanup.append(self.close_simulator())
         if self.worker:
             cleanup.append(asyncio.get_running_loop().run_in_executor(self.pool, self.worker.vision.close))
         try:

@@ -145,7 +145,7 @@ def run(pipe, session, stream):
                 image = robot.render(state, request)
                 state["render_ms"] = now_ms() - start
             pipe.send((state, image))
-    except (EOFError, BrokenPipeError):
+    except (EOFError, BrokenPipeError, ConnectionResetError):
         pass
     finally:
         physics.finished.set()
