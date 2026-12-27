@@ -102,6 +102,27 @@ class PhysicsTests(unittest.TestCase):
         self.robot.step(.25)
         self.assertNotEqual(self.robot.render(), data)
 
+    def test_home_framing_and_workspace_markers(self):
+        jpeg = self.robot.render()
+        image = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+        # SO-101's yellow mesh should fill ~70% of the operator view at home.
+        blue, green, red = cv2.split(image)
+        rows, cols = np.where((red > 135) & (green > 100) & (blue < 85))
+        self.assertTrue(.67 < np.ptp(rows) / image.shape[0] < .76)
+        self.assertAlmostEqual(np.mean(cols) / image.shape[1], .5, delta=.04)
+
+        # A far +Y request is on the left and a far -Y request on the right.
+        # Check directly on the overlay to avoid JPEG-dependent color tolerances.
+        for side in (-1, 1):
+            request = np.array([.41, side * .25, .41])
+            self.robot.render(self.start, request)
+            overlay = np.zeros_like(image)
+            self.robot.markers(overlay, self.robot.renderer.scene, request, self.start["xyz_m"])
+            y, x = np.where(overlay[:, :, 2] == 255)
+            self.assertGreater(y.min(), 0)
+            self.assertGreater(side * (overlay.shape[1] / 2 - np.mean(x)), 10)
+            self.assertTrue(np.any(overlay[:, :, 1] == 235))
+
     def test_render_matches_detached_feedback(self):
         measured, request = self.robot.state(), self.robot.request.copy()
         jpeg = self.robot.render(measured, request)
