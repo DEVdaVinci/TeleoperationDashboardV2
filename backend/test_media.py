@@ -101,7 +101,7 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
         camera.close = AsyncMock()
         async with asyncio.timeout(2):
             await camera.stream(source)
-        camera.close.assert_awaited_once_with(code=1011)
+        camera.close.assert_awaited_once_with(code=4511)
         self.assertIn("input ended", camera.error.await_args.args[0])
 
     async def test_overwrite_only_waiting_frame(self):

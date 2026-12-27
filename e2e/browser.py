@@ -140,16 +140,42 @@ class Run:
             return all(f["observation"]["tracked"] and f["observation"]["label"] == side
                        for f in self.frames[-4:])
 
+        # This policy belongs to the test operator. The application must
+        # remain held until another deliberate click after reacquisition.
         self.wait(lambda: tracked() and self.frames[-1]["stable"], "stable selected hand", 30)
-        self.command("Start following")
-        self.state("ARMED")
-        self.page.wait_for_timeout(round(seconds * 1000))
-        first_loss = next((i for i, f in enumerate(self.frames)
-                           if f["state"] == "ARMED" and i + 1 < len(self.frames)
-                           and not self.frames[i+1]["observation"]["tracked"]), None)
-        if first_loss is not None:
-            assert all(f["state"] == "HOLD" for f in self.frames[first_loss + 1:])
-            print("Tracking loss held through end of sample")
+        end = time.monotonic() + seconds
+        clicks = losses = 0
+        last = 0
+        previous = "HOLD"
+        seen_ack = False
+        while time.monotonic() < end:
+            self.page.wait_for_timeout(80)
+            for row in self.frames[last:]:
+                if previous == "ARMED" and not row["observation"]["tracked"]:
+                    assert row["state"] == "HOLD", "Loss still armed"
+                    losses += 1
+                if previous == "HOLD" and row["state"] == "ARMED":
+                    assert seen_ack, "Rearmed without a successful operator command"
+                if row["state"] == "ARMED":
+                    seen_ack = False
+                previous = row["state"]
+            last = len(self.frames)
+            if previous != "HOLD" or not tracked() or not self.frames[-1]["stable"]:
+                continue
+            button = self.page.get_by_role("button", name="Resume here" if self.frames[-1]["neutral"]
+                                           else "Start following", exact=True)
+            if button.count() != 1 or not button.is_enabled():
+                continue
+            count = len(self.acks)
+            button.click(timeout=2800)
+            self.wait(lambda: len(self.acks) > count, "explicit arm acknowledgment")
+            ack = self.acks[-1][0]
+            if ack["ok"]:
+                clicks += 1
+                seen_ack = True
+            else:
+                assert ack["reason"] in ("stable_tracking_required", "expired"), ack["reason"]
+        print("Deliberate starts including resumes", clicks, "tracking losses held", losses)
         moving = [f for f in self.frames if f["state"] == "ARMED" and f["target"]]
         assert moving, "No targets reached an armed simulator"
         if self.frames[-1]["state"] == "ARMED":
@@ -245,9 +271,12 @@ def main():
     parser.add_argument("--channel", default="chrome")
     parser.add_argument("--clip", type=Path, help="Private local input. Disables recording and screenshots.")
     parser.add_argument("--side", choices=["Left", "Right"], default="Right")
+    parser.add_argument("--offset", type=float, default=0, help="Start a local clip at this source time in seconds.")
     parser.add_argument("--seconds", type=float, default=8)
     parser.add_argument("--screenshots", action="store_true", help="Synthetic input only.")
     args = parser.parse_args()
+    if args.offset < 0 or (args.offset and not args.clip):
+        parser.error("Use a nonnegative clip offset with --clip.")
     if args.clip and not args.clip.is_file():
         parser.error("Clip file is missing.")
     if args.clip and (args.screenshots or args.restart_api):
@@ -270,6 +299,25 @@ def main():
         context = browser.new_context(viewport={"width": 1440, "height": 960})
         page = context.new_page()
         run = Run(page)
+        if args.offset:
+            # Seek before the first browser frame so the requested test window
+            # still traverses the application capture and signaling code.
+            page.add_init_script("""
+                const play = HTMLMediaElement.prototype.play
+                HTMLMediaElement.prototype.play = async function() {
+                    if (this.src.startsWith('blob:') && !this.dataset.checkedStart) {
+                        this.dataset.checkedStart = "yes"
+                        if (!this.readyState)
+                            await new Promise(resolve => this.addEventListener('loadedmetadata', resolve, {once:true}))
+                        if (this.duration <= """ + json.dumps(args.offset) + """)
+                            throw Error("Clip offset exceeds duration")
+                        const seek = new Promise(resolve => this.addEventListener('seeked', resolve, {once:true}))
+                        this.currentTime = """ + json.dumps(args.offset) + """
+                        await seek
+                    }
+                    return play.call(this)
+                }
+            """)
         page.goto(args.url)
         assert page.url.rstrip("/") == args.url, "Operator origin changed"
         run.connect(args.side, args.clip)

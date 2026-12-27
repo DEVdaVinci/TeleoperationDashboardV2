@@ -151,7 +151,7 @@ class Operator(AsyncWebsocketConsumer):
         except Exception:
             log.exception("Station startup failed")
             await self.emit(type="error", reason="Check model setup and simulator logs")
-            await self.close(1011)
+            await self.close(4511)
             await self.release()
 
     async def watch(self):
@@ -162,7 +162,7 @@ class Operator(AsyncWebsocketConsumer):
             if not self.sim.process.is_alive() or self.control.failed:
                 self.lost = True
                 await self.emit(type="error", reason="Simulator unavailable")
-                await self.close(1011)
+                await self.close(4511)
                 return
             if getattr(self, "started", 0) and self.control.frame == 0 and now_ms() - self.started > 70000:
                 await self.camera_lost("camera_start_timeout")
