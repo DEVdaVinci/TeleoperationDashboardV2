@@ -17,6 +17,18 @@ from .models import Event, Recording, Session, WRITER
 log = logging.getLogger(__name__)
 
 
+def session_metadata(telemetry):
+    # Session summaries contain only calibration parameters, even if a caller
+    # keeps an entire reference observation around for live inspection.
+    neutral = telemetry.get("neutral", telemetry.get("calibration"))
+    if isinstance(neutral, dict):
+        fields = ("frame", "xyz_m", "quat_xyzw", "center", "span_px", "palm", "scale")
+        neutral = {key: neutral[key] for key in fields if key in neutral}
+        if "calibration" in telemetry:
+            neutral["id"] = telemetry["calibration"]
+    return neutral, telemetry.get("settings")
+
+
 def owner_id(key):
     # A session index must not double as a reusable browser credential.
     return sha256(key.encode()).hexdigest()
@@ -76,9 +88,10 @@ class Recorder:
             return
         if self.report["recording"]:
             self._submit("sample", telemetry.copy(), camera_jpeg, robot_jpeg)
-        elif self.session.calibration != telemetry.get("neutral", telemetry.get("calibration")):
-            self._submit("metadata", {key: telemetry.get(key) for key in
-                                      ("neutral", "calibration", "settings") if key in telemetry})
+        else:
+            calibration, params = session_metadata(telemetry)
+            if calibration != self.session.calibration or (params and params != self.session.settings):
+                self._submit("metadata", calibration, params)
 
     def _submit(self, action, *args):
         if action == "sample" and self.messages.qsize() >= 24:
@@ -136,18 +149,17 @@ class Recorder:
             if self.archive:
                 self.archive.event(at_ms, payload)
         elif action == "metadata":
-            self._metadata(args[0])
+            self._metadata(*args)
         elif action == "sample" and self.archive:
             self.archive.append(*args)
-            self._metadata(args[0])
+            self._metadata(*session_metadata(args[0]))
             self.report.update(frames=len(self.archive.index), size_bytes=self.archive.size)
             if len(self.archive.index) == 1 or len(self.archive.index) % 16 == 0:
                 self._checkpoint()
         return True
 
-    def _metadata(self, telemetry):
-        calibration = telemetry.get("neutral", telemetry.get("calibration"))
-        params = telemetry.get("settings") or self.session.settings
+    def _metadata(self, calibration, params):
+        params = params or self.session.settings
         if calibration != self.session.calibration or params != self.session.settings:
             self.session.calibration = calibration
             self.session.settings = params
@@ -171,7 +183,15 @@ class Recorder:
         self.take.ended_at = timezone.now()
         self.report.update(recording=False, state=self.take.state, reason=reason)
         try:
-            self._checkpoint()
+            try:
+                self._checkpoint()
+            except OSError:
+                # A full or disconnected volume can prevent manifest replacement.
+                # Preserve PostgreSQL's last flushed index and close the take.
+                self.take.state = "incomplete"
+                self.take.reason = reason or "write_failed"
+                self.take.save(update_fields=["state", "reason", "ended_at", "dropped"])
+                raise
         finally:
             if self.archive:
                 self.archive.files.close()
