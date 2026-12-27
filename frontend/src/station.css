@@ -183,7 +183,7 @@ main{padding-bottom:42px}
  .station .identity span{overflow-wrap:anywhere}
 }
 @media(max-width:759px){
-  .station .stage{aspect-ratio:auto;height:clamp(124px,21dvh,202px)}
+  .station .stage{flex:none;aspect-ratio:auto;height:clamp(124px,21dvh,202px)}
   .station .feed{aspect-ratio:auto;height:clamp(124px,21dvh,222px)}
   .station .commands{position:sticky;top:3px;z-index:5;box-shadow:0 5px 16px #080e1499}
   .station .heading{padding:10px 0}
