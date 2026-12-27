@@ -133,7 +133,8 @@ class LeaseTests(unittest.IsolatedAsyncioTestCase):
         await self.op.process(4, now_ms(), None, {})
         self.assertEqual((await self.message())["settings"]["invert"], flags)
         held = self.recorder.sample.await_args.args[0]
-        self.assertEqual(held["seq"], edited["applied_seq"])
+        # One observation RPC follows the acknowledged hold.
+        self.assertEqual(held["seq"], edited["applied_seq"] + 1)
         self.assertTrue(held["resume_required"])
         self.assertIsNone(held["target"])
 
