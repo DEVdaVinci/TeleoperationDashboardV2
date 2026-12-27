@@ -1,6 +1,8 @@
 """Local Chrome acceptance. Default is Chromium's generated camera, never hardware."""
 import argparse
 import json
+import math
+import re
 import subprocess
 from urllib.parse import urlsplit
 import statistics
@@ -16,6 +18,47 @@ def describe(samples):
         return {"n": 0}
     return {"n": len(samples), "median": round(statistics.median(samples), 2),
             "p95": round(sorted(samples)[-(-len(samples) * 95 // 100) - 1], 2)}
+
+
+def verify_translations(frames):
+    """Check direction in the raw image against the *requested* tool motion.
+
+    Only compare adjacent frames of the same calibration. The output filter
+    steps toward the workspace-clipped goal, so compare against the previous
+    target, not the previous palm position or the IK-limited measured tool.
+    """
+    checked = {}
+    for prior, row in zip(frames, frames[1:]):
+        if row["state"] != "ARMED":
+            continue
+        neutral = row["neutral"]
+        if prior["frame"] == neutral["frame"]:
+            before = neutral["xyz_m"]
+        elif prior["state"] == "ARMED" and prior["calibration"] == row["calibration"]:
+            before = prior["target"]["xyz_m"]
+        else:
+            continue
+        obs = row["observation"]
+        uv = [(u * 960, v * 960 * obs.get("aspect", 9/16)) for u, v, _ in obs["uv"]]
+        span = max(math.dist(uv[0], uv[j]) for j in (5, 9, 13, 17))
+        # More span requests forward; raw image left requests robot-right (-Y).
+        raw = (span - neutral["span_px"], uv[9][0] - neutral["center"][0],
+               neutral["center"][1] - uv[9][1])
+        flags = row["settings"]["invert"]
+        key = "".join(axis for axis in "xyz" if flags[axis]) or "default"
+        counts = checked.setdefault(key, [0, 0, 0])
+        for i, axis in enumerate("xyz"):
+            sign = -1 if flags[axis] else 1
+            delta = raw[i] * (.0026, .00048, .00072)[i] * row["settings"]["gain"]
+            goal = neutral["xyz_m"][i] + sign * delta
+            goal = min((.41, .25, .41)[i], max((.08, -.25, .015)[i], goal))
+            if abs(goal - before[i]) > .0001:
+                step = row["target"]["xyz_m"][i] - before[i]
+                assert step * (goal - before[i]) > 0, (row["side"], key, axis, row["frame"])
+                counts[i] += 1
+    print("Translation sign checks (X, Y, Z)", checked)
+    for mask in ("default", "x", "y", "z", "xz"):
+        assert mask in checked and all(checked[mask]), f"Insufficient clip movement for {mask}"
 
 
 class Run:
@@ -134,6 +177,86 @@ class Run:
             assert not ambiguous, "Selected hand changed"
             result["matched_side"] = sorted({f["observation"]["label"] for f in matches})
         print(json.dumps(result, indent=2))
+
+    def check_directions(self):
+        """Use real, decoded clip frames for every deliberate operator transition."""
+        # Loop only the test input. Tracking can drop between stable windows.
+        self.page.locator("video").evaluate("video => { video.loop = true }")
+        mirror = self.page.get_by_role("checkbox", name="Mirror preview")
+        expect(mirror).to_be_checked()
+        mask = dict.fromkeys("xyz", False)
+        assert self.frames[-1]["settings"]["invert"] == mask
+        controls = {axis: self.page.get_by_role("checkbox", name=re.compile(f"^Invert {axis.upper()} "))
+                    for axis in mask}
+        for box in controls.values():
+            expect(box).not_to_be_checked()
+
+        def acquire():
+            # Only the test operator may resume after an edit or tracking loss.
+            deadline = time.monotonic() + 45
+            while time.monotonic() < deadline:
+                self.page.wait_for_timeout(90)
+                row = self.frames[-1]
+                if row["state"] == "ARMED":
+                    if row["stable"] and self.frames[-2]["state"] == "ARMED":
+                        return
+                    continue
+                if not row["stable"]:
+                    continue
+                label = "Resume here" if row["neutral"] or row["resume_required"] else "Start following"
+                start = self.page.get_by_role("button", name=label, exact=True)
+                if not start.is_visible() or not start.is_enabled():
+                    continue
+                count = len(self.acks)
+                start.click(timeout=3000)
+                self.wait(lambda: len(self.acks) > count, "deliberate resume")
+                ack = self.acks[-1][0]
+                if ack["ok"]:
+                    assert ack["action"] == ("resume" if row["resume_required"] else "follow")
+                    self.wait(lambda: self.frames[-1]["seq"] > ack["applied_seq"], "fresh calibration")
+                else:
+                    assert ack["reason"] in ("stable_tracking_required", "expired"), ack["reason"]
+            raise AssertionError("Clip needs a longer window of stable wrist tracking")
+
+        # Each transition changes one axis while following, including restores.
+        acquire()
+        for axis in ("x", "x", "y", "y", "z", "x"):
+            count = len(self.acks)
+            mirror.click()
+            expect(self.page.locator(".feed")).to_have_class(
+                re.compile(r"\braw\b" if not mirror.is_checked() else r"^feed$"))
+            assert len(self.acks) == count, "Mirror sent a robot action"
+            acquire()
+            mask[axis] = not mask[axis]
+            count = len(self.acks)
+            controls[axis].click()
+            self.wait(lambda: len(self.acks) > count, "direction acknowledgment")
+            ack = self.acks[-1][0]
+            assert ack["ok"] and ack["action"] == "directions" and ack["invert"] == mask
+            assert ack["state"] == "HOLD" and ack["resume_required"]
+            self.state("HOLD")
+            expect(self.page.get_by_role("button", name="Resume here", exact=True)).to_be_visible()
+            expect(self.page.get_by_role("button", name="Set neutral", exact=True)).to_be_disabled()
+            expect(self.page.locator(".guidance")).to_contain_text(axis.upper() + " direction")
+            for name, box in controls.items():
+                expect(box).to_be_checked(checked=mask[name])
+
+            # Wait past the acquisition gate; movement needs an actual button press.
+            start = len(self.frames)
+            self.wait(lambda: self.frames[-1]["stable"] and len(self.frames) >= start + 4,
+                      "stable tracking while held", 35)
+            for row in self.frames[start:]:
+                if row["seq"] < ack["applied_seq"]:
+                    continue
+                assert row["state"] == "HOLD" and row["resume_required"]
+                assert row["settings"]["invert"] == mask
+                assert row["neutral"] is None and row["target"] is None
+            acquire()
+            print("Confirmed Hold and deliberate resume", mask)
+        if self.frames[-1]["state"] == "ARMED":
+            self.command("Hold")
+        self.state("HOLD")
+        verify_translations(self.frames)
 
     def check_clip(self, side, seconds):
         def tracked():
@@ -273,10 +396,13 @@ def main():
     parser.add_argument("--side", choices=["Left", "Right"], default="Right")
     parser.add_argument("--offset", type=float, default=0, help="Start a local clip at this source time in seconds.")
     parser.add_argument("--seconds", type=float, default=8)
+    parser.add_argument("--directions", action="store_true", help="Exercise direction changes on a tracked local clip.")
     parser.add_argument("--screenshots", action="store_true", help="Synthetic input only.")
     args = parser.parse_args()
     if args.offset < 0 or (args.offset and not args.clip):
         parser.error("Use a nonnegative clip offset with --clip.")
+    if args.directions and not args.clip:
+        parser.error("--directions requires a local --clip.")
     if args.clip and not args.clip.is_file():
         parser.error("Clip file is missing.")
     if args.clip and (args.screenshots or args.restart_api):
@@ -321,7 +447,9 @@ def main():
         page.goto(args.url)
         assert page.url.rstrip("/") == args.url, "Operator origin changed"
         run.connect(args.side, args.clip)
-        if args.clip:
+        if args.directions:
+            run.check_directions()
+        elif args.clip:
             run.check_clip(args.side, args.seconds)
         else:
             run.check_synthetic(args.url)
