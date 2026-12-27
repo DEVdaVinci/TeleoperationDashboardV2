@@ -58,6 +58,7 @@ class Preview(AsyncWebsocketConsumer):
 
     async def publish(self, frame, camera, robot):
         if self.pending is None:
+            self.sent_ms = now_ms()
             self.pending = frame
             header = json.dumps(dict(frame=frame, camera_bytes=len(camera))).encode()
             await self.send(bytes_data=struct.pack(">I", len(header)) + header + camera + robot)
@@ -104,18 +105,20 @@ class Operator(AsyncWebsocketConsumer):
         query = parse_qs(self.scope["query_string"].decode("ascii", "replace"))
         self.side = query.get("side", [""])[0]
         self.source = query.get("source", [""])[0]
+        gain = query.get("gain", ["1"])[0]
         if (not self.owner or not authorized
-                or self.side not in ("Left", "Right") or self.source not in ("webcam", "clip")):
+                or self.side not in ("Left", "Right") or self.source not in ("webcam", "clip")
+                or gain not in ("0.5", "0.75", "1")):
             await self.close(4403)
             return
         await self.accept()
         # A tab can reconnect while the old owner is finalizing a recording.
         for _ in range(30):
-            if not active or not active.closing:
+            if not active or not (active.closing or active.lost):
                 break
             await asyncio.sleep(.1)
         if active:
-            await self.emit(type="busy", reason="Another operator is connected")
+            await self.emit(type="busy", reason="Another tab owns this station. Click Disconnect there before connecting here.")
             await self.close(4409)
             return
         active = self
@@ -130,7 +133,7 @@ class Operator(AsyncWebsocketConsumer):
             from motion import Mapper
             self.recorder = await open_session(self.session, self.owner, self.side, self.source)
             self.sim = Simulator(self.session, self.stream)
-            self.control = Controller(self.session, self.stream, self.sim, Mapper())
+            self.control = Controller(self.session, self.stream, self.sim, Mapper(float(gain)))
             response, worker = await asyncio.gather(
                 asyncio.to_thread(self.sim.response, 35),
                 asyncio.get_running_loop().run_in_executor(self.pool, Worker),
@@ -154,21 +157,33 @@ class Operator(AsyncWebsocketConsumer):
     async def watch(self):
         while not self.closing:
             await asyncio.sleep(.2)
+            if self.closing or self.lost:
+                return
             if not self.sim.process.is_alive() or self.control.failed:
+                self.lost = True
                 await self.emit(type="error", reason="Simulator unavailable")
                 await self.close(1011)
                 return
+            if getattr(self, "started", 0) and self.control.frame == 0 and now_ms() - self.started > 70000:
+                await self.camera_lost("camera_start_timeout")
+                return
             if now_ms() - self.control.last_tick > 3500:
-                await self.camera_lost()
+                await self.camera_lost("operator_timeout")
+                return
+            if self.preview and self.preview.pending is not None and now_ms() - self.preview.sent_ms > 1500:
+                await self.camera_lost("preview_timeout")
                 return
             if self.control.robot["state"] == "ARMED" and (
                     now_ms() - self.control.decoded_ms > MAX_AGE or
                     now_ms() - self.control.last_tick > 1500):
-                await self.control.action("hold", "lease_expired")
+                reason = "operator_timeout" if now_ms()-self.control.last_tick > 1500 else "camera_timeout"
+                await self.control.action("hold", reason)
                 await self.emit(type="state", state=self.control.robot["state"],
                                 reason=self.control.robot["reason"])
 
     async def receive(self, text_data=None, bytes_data=None):
+        if self.lost or self.closing:
+            return
         started = now_ms()
         try:
             if not text_data or len(text_data) > 512:
@@ -186,12 +201,16 @@ class Operator(AsyncWebsocketConsumer):
             await self.emit(type="ack", ok=False, reason="invalid_or_duplicate")
             return
         self.client_seq = seq
-        if action in ("record", "finish"):
+        if action in ("follow", "arm") and (not self.camera or not self.preview or
+                (self.preview.pending is not None and now_ms() - self.preview.sent_ms > 1500)):
+            error = "preview_unavailable"
+        elif action in ("record", "finish"):
             method = self.recorder.start if action == "record" else self.recorder.finish
             error = "" if await method() else "recording_unavailable"
         else:
             error = await self.control.action(action)
         ack = dict(type="ack", seq=seq, action=action, ok=not error, reason=error,
+                   frame=self.control.frame, applied_seq=self.control.robot.get("applied_seq"),
                    state=self.control.robot["state"], ack_ms=now_ms() - started,
                    recording=self.recorder.status())
         await self.recorder.event(ack)
@@ -202,7 +221,7 @@ class Operator(AsyncWebsocketConsumer):
         obs, camera, pose_ms = await asyncio.get_running_loop().run_in_executor(
             self.pool, self.worker.process, rgb, decoded_ms, self.side)
         pose_end = now_ms()
-        if self.closing:
+        if self.closing or self.lost:
             return
         control = self.control
         rejected, image = await control.update(frame, decoded_ms, obs)
@@ -215,8 +234,9 @@ class Operator(AsyncWebsocketConsumer):
                          source=self.source, frame=frame, decoded_ms=decoded_ms,
                          observation=obs, calibration=control.calibration, neutral=control.neutral,
                          target=control.target, robot=robot, state=robot["state"],
-                         stable=control.stable(), seq=control.seq, rejected=rejected,
-                         settings=dict(depth="approximate", side=self.side, source=self.source),
+                         stable=control.stable() and control.frame > control.last_applied_frame if robot["state"] == "HOLD" else control.stable(), seq=control.seq, rejected=rejected,
+                         settings=dict(depth="approximate", side=self.side, source=self.source,
+                                       gain=control.mapper.gain, max_age_ms=MAX_AGE),
                          timing=dict(pose_ms=pose_ms, queue_ms=start-decoded_ms,
                                      camera_ms=max(0,pose_end-start-pose_ms), sim_ms=end-pose_end,
                                      render_ms=robot.get("render_ms"),
@@ -227,12 +247,18 @@ class Operator(AsyncWebsocketConsumer):
         if self.preview:
             await self.preview.publish(frame, camera, image)
 
-    async def camera_lost(self):
+    async def camera_lost(self, reason="camera_lost"):
         if self.closing or self.lost:
             return
         self.lost = True
         try:
-            await self.control.action("hold", "camera_lost")
+            await self.control.action("hold", reason)
+            if reason == "camera_start_timeout":
+                await self.emit(type="error", reason="No video arrived. Check camera access and try again.")
+            elif reason == "preview_timeout":
+                await self.emit(type="error", reason="Preview stalled. Reconnect for fresh frames.")
+            else:
+                await self.emit(type="state", state=self.control.robot["state"], reason=reason)
         finally:
             await self.close(4408)
 

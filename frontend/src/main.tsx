@@ -4,11 +4,12 @@ import "bootstrap/dist/css/bootstrap.min.css"
 import "./station.css"
 import {Link, type Message} from "./link"
 import type {Sample,RecordingState} from "./types"
-import Inspection from "./Inspection"
+import Inspection, {CameraMap} from "./Inspection"
+import {guidance} from "./guide"
 import Sessions from "./Sessions"
 
 const text = (reason:string) => reason.replaceAll("_"," ")
-const ms = (value?:number) => value == null ? "—" : Math.round(value)+" ms"
+const ms = (value?:number|null) => value == null ? "—" : Math.round(value)+" ms"
 const size = (bytes:number) => (bytes/1048576).toFixed(1)+" MB"
 
 function Metrics({sample,ack}:{sample:Sample|null;ack?:number}) {
@@ -23,10 +24,34 @@ function Metrics({sample,ack}:{sample:Sample|null;ack?:number}) {
   </div>
 }
 
+function FrameDetails({sample:s}:{sample:Sample}){
+  const {stats, timing, robot} = s
+  return <details className="panel diagnostics">
+    <summary>Frame timing and control</summary>
+    <dl>
+      <div><dt>Stream</dt><dd>{s.side} · {stats.input_size?.join("×")} · {s.source}</dd></div>
+      <div><dt>Stream timestamp</dt><dd>{ms(stats.pts_ms)}</dd></div>
+      <div><dt>Waiting for worker</dt><dd>{ms(timing.queue_ms)}</dd></div>
+      <div><dt>Camera conversion + JPEG</dt><dd>{ms(timing.camera_ms)}</dd></div>
+      <div><dt>Measured after decode</dt><dd>{ms(robot.measured_ms-s.decoded_ms)}</dd></div>
+      <div><dt>Robot JPEG</dt><dd>{ms(timing.render_ms)}</dd></div>
+      <div><dt>Robot response</dt><dd>{s.rejected||robot.reason||"Accepted"} · #{robot.applied_seq}</dd></div>
+      <div><dt>Reach scale</dt><dd>{s.settings?.gain??1}× · depth estimate</dd></div>
+      <div><dt>Recorder skips</dt><dd>{s.recording.dropped}</dd></div>
+    </dl>
+  </details>
+}
+
 function App(){
   const [side,setSide]=useState("Right")
   const [source,setSource]=useState("webcam")
+  const [gain,setGain]=useState("1")
   const [file,setFile]=useState<File>()
+  const [manual,setManual]=useState(false)
+  const [overlay,setOverlay]=useState(true)
+  const [help,setHelp]=useState(false)
+  const [paused,setPaused]=useState("")
+  const [pending,setPending]=useState(false)
   const [phase,setPhase]=useState("Offline")
   const [state,setState]=useState("HOLD")
   const [notice,setNotice]=useState("")
@@ -44,19 +69,30 @@ function App(){
   const current=frozen ?? sample
   const locked=state==="STOPPED"
   const armed=state==="ARMED"
-  const tracking=!!sample?.stable && !stale
+  const tracking=!!sample?.stable && !stale && phase==="Connected"
   const calibrated=!!sample?.neutral && !locked
   const recording=!!summary?.recording
 
   useEffect(()=>{
     fetch("/api/health/").catch(()=>setNotice("Station unavailable"))
-    return ()=>link.current?.close()
+    const pause=()=>{if(document.hidden)link.current?.command("hold")}
+    const release=()=>link.current?.close()
+    document.addEventListener("visibilitychange",pause)
+    window.addEventListener("pagehide",release)
+    return ()=>{
+      release()
+      document.removeEventListener("visibilitychange",pause)
+      window.removeEventListener("pagehide",release)
+    }
   },[])
 
   function disconnect(reason=""){
     link.current?.close()
     link.current=null
     clearTimeout(timeout.current)
+    setManual(false)
+    setPaused("")
+    setPending(false)
     setState("HOLD")
     setPhase("Offline")
     setNotice(reason)
@@ -72,16 +108,31 @@ function App(){
     if(data.state) setState(data.state)
     if(data.recording) setSummary(data.recording)
     if(ms!==undefined) setRtt(ms)
-    if(data.type==="ack") setNotice(data.ok ? "" : text(data.reason))
-    if(data.type==="state") setNotice(text(data.reason))
+    if(data.type==="ack") {
+      setPending(false)
+      if(data.ok && data.action==="neutral") setManual(true)
+      if(data.ok && ["arm","follow","reset","stop"].includes(data.action)){
+        setManual(false)
+        setPaused("")
+      }
+      if(data.ok && data.action==="hold")setPaused("operator")
+      setNotice(data.ok?"":data.reason==="stable_tracking_required"?"Tracking changed. Keep your palm still and try again.":text(data.reason))
+    }
+    if(data.type==="state") setPaused(data.reason)
   }
 
   function frame(row:Sample){
-    if(row.stable) setNotice(last=>["tracking lost","lease expired","operator timeout"].includes(last)?"":last)
+
     setPhase("Connected")
+    if(row.state==="HOLD" && row.neutral && row.robot.reason!=="ready" && row.robot.reason) {
+      setPaused(previous=>previous==="tracking_lost"?previous:row.robot.reason)
+    }
+    if(row.stable) setNotice(last=>last.startsWith("Tracking changed")?"":last)
+    if(row.state!=="HOLD")setManual(false)
     setSample(row)
     setState(row.state)
     setSummary(row.recording)
+
     clearTimeout(timeout.current)
     setStale(false)
     timeout.current=window.setTimeout(()=>setStale(true),850)
@@ -90,15 +141,18 @@ function App(){
   function connect(){
     if(!video.current || link.current || (source==="clip"&&!file)) return
     setNotice("")
+    setHelp(false)
+    window.scrollTo({top:0})
     setPhase("Starting")
     const connection = link.current = new Link(status,frame,disconnect)
-    void connection.connect(side,source==="webcam"?"webcam":file!,video.current)
+    void connection.connect(side,source==="webcam"?"webcam":file!,video.current,gain)
   }
 
   function command(action:string){
+    setPending(true)
     link.current?.command(action)
     setNotice("")
-    if(["arm","reset","stop"].includes(action))freeze(null)
+    if(["follow","arm","reset","stop"].includes(action))freeze(null)
   }
 
   async function inspect(){
@@ -118,16 +172,31 @@ function App(){
     } catch {setNotice("Frame expired. Try again.")}
   }
 
-  const guide = !online ? "Choose your hand and connect a video source." :
-    locked ? "Stop latched. Reset, then set a new neutral." :
-    stale ? "No fresh video. Check the camera." :
-    !sample ? "Waiting for decoded video…" :
-    !tracking ? "Keep the selected shoulder, elbow and hand in view." :
-    !calibrated ? "Hold your palm steady and set neutral." :
-    armed ? "Move gently. Pinch thumb and index to close." :
-    "Return to neutral, then arm to resume."
+  const feedback = guidance({sample,side,phase,online,locked,armed,stale,tracking,calibrated,
+                              frozen:!!frozen,notice,manual,paused})
+  const primary = armed ? "Hold" : manual ? "Arm" : calibrated ? "Resume here" : "Start following"
+  const unavailable = !tracking || !!frozen || pending
+  const displayedState = archive||frozen ? current?.state : stale && armed ? "STALE" : state
+  const operate = <section className={"panel commands "+(armed?"following":locked?"halted":"")}>
+    <div className="guidance" role="status" aria-live="polite">
+      <strong>{feedback.title}</strong>
+      <span>{feedback.detail}</span>
+    </div>
+    <div className="buttons">
+      {locked ? <button className="primary" onClick={()=>command("reset")}>Reset</button> :
+        frozen ? <button className="primary" onClick={inspect}>Return to live</button> :
+        <button className="primary" disabled={armed?false:unavailable}
+            onClick={()=>command(armed?"hold":manual?"arm":"follow")}>{primary}</button>}
+      <button className="danger" onClick={()=>command("stop")} disabled={!online}>Stop</button>
+      <button className="why" aria-expanded={help} aria-label="How to operate" onClick={()=>setHelp(!help)}>?</button>
+    </div>
+  </section>
+  const reference = <div className="neutral">
+    <button disabled={!tracking||locked||armed||!!frozen||pending} onClick={()=>command("neutral")}>Set neutral</button>
+    <span>{manual?"Reference saved. Arm to follow from this hand position.":"Optional · pair your hand with the current tool pose while held."}</span>
+  </div>
 
-  return <div className="station">
+  return <div className={"station "+(!archive&&online?"operating":"")}>
     <header className="bar">
       <div className="shell">
         <div className="brand"><i aria-hidden="true"/><b>Relay</b><span>Teleoperation</span></div>
@@ -140,7 +209,7 @@ function App(){
       </div>
     </header>
     <main className="shell">
-      <video ref={video} muted playsInline hidden/>
+      <video ref={video} muted playsInline className="source-element" aria-hidden="true"/>
       {archive && <Sessions onSample={setSample} onBack={()=>{setSample(null);setArchive(false)}}/>}
       {(!archive || sample) && <>
         <div className="heading">
@@ -148,14 +217,33 @@ function App(){
           <div className="identity">{current && <span>Session {current.session.slice(0,8)} · Stream {current.stream.slice(0,6)}</span>}
             <span data-testid="frame">Frame {current?.frame??"—"}</span></div>
         </div>
+        {!archive && <>
+          {operate}
+          {help && <section className="panel help-panel">
+            <button className="minor" onClick={()=>setHelp(false)}>Close</button>
+            <h2>How to move the arm</h2>
+            <ol>
+              <li>Choose your own left or right hand and click Connect. The camera is mirrored. Keep the wrist and fingers of that hand visible. The elbow is optional.</li>
+              <li>Open your hand in a comfortable position. Start following pairs it with the robot’s measured pose and arms motion. You can begin at any comfortable angle.</li>
+              <li>Move laterally, lift or reach toward the lens. Rotate your wrist. Pinch thumb to index to close the gripper. Depth uses apparent palm size, so rotation affects it.</li>
+              <li>Hold pauses the arm. After Hold or tracking loss, keep your hand still and press Resume here. This creates a new hand reference at the held pose.</li>
+              <li>Set neutral lets you preview a reference while held. Arm starts from that saved reference. Stop latches. Reset unlocks the controls and clears calibration.</li>
+              <li>Inspect frame holds the robot and freezes all panels. Return to live, then explicitly resume. Disconnect releases the camera and closes the session.</li>
+            </ol>
+          </section>}
+        </>}
         <div className="workspace">
           <section className="panel simulation">
             <div className="cap"><h2>Robot view</h2><span>MuJoCo · CPU</span>
-              <b data-testid="state" className={"flag "+(archive?"":state)}>{archive?current?.state:state}</b>
+              <b data-testid="state" className={"flag "+displayedState}>{displayedState}</b>
             </div>
             <div className="stage">
               <img alt="SO-101 simulated tool and joints" src={current?.robotImage||"/api/home/"}/>
               <span className="stage-label">{archive?"REPLAY":frozen?"FROZEN":current?"SIMULATION":"HOME POSE"}</span>
+              {current && <div className="grip">
+                <span>Grip {Math.round((current.robot.joints_rad[5]??0)*180/Math.PI)}°</span>
+                <meter min="0" max="1.45" value={current.robot.joints_rad[5]??0} aria-label="Gripper opening"/>
+              </div>}
               <div className="axis"><span>+Z ↑</span><span>+Y ←</span></div>
             </div>
             <div className="under">
@@ -173,59 +261,57 @@ function App(){
                   {current?.observation.tracked?current.side+" tracked":current?"Searching":"Off"}
                 </b>
               </div>
-              <div className="feed">{current?<img alt="Mirrored operator" src={current.camera}/>:
+              <div className="feed">{current?(overlay?<CameraMap sample={current}/>:<img alt="Mirrored operator" src={current.camera}/>):
                 <div className="standby"><svg width="38" height="38" viewBox="0 0 36 36" stroke="currentColor" fill="none" strokeWidth="1.7"><rect x="4" y="9" width="20" height="18" rx="4"/><path d="M24 15l8-4v14l-8-4"/></svg>
-                  {online?"Waiting for video":"Camera off"}</div>}
+                  {online?phase==="Starting"?"Loading vision and robot…":"Waiting for video":"Camera off"}</div>}
                 {current && <span className="stage-label">MIRRORED · {current.observation.hands} HANDS</span>}
               </div>
               {!archive && <div className="settings">
+                {!online && <>
                 <div className="btn-group" aria-label="Operator hand">
                   {["Left","Right"].map(s=><button className={"btn "+(s===side?"chosen":"")} key={s}
                     disabled={online} aria-pressed={s===side} onClick={()=>setSide(s)}>{s}</button>)}
                 </div>
+                <select aria-label="Translation scale" title="Translation scale" disabled={online}
+                    value={gain} onChange={e=>setGain(e.target.value)}>
+                  <option value="1">1× reach</option><option value="0.75">0.75× reach</option>
+                  <option value="0.5">0.5× reach</option>
+                </select>
                 <select aria-label="Source" disabled={online} value={source} onChange={e=>setSource(e.target.value)}>
                   <option value="webcam">Webcam</option><option value="clip">Local clip</option>
                 </select>
                 {source==="clip" && <input type="file" accept="video/*" aria-label="Clip" disabled={online}
                    onChange={e=>setFile(e.target.files?.[0])}/>}
+                </>}
+                {online && <span className="source-readout">{side} · {source==="clip"?"Test clip":"Webcam"} · {gain}× reach</span>}
+                {online && <button onClick={()=>setOverlay(!overlay)} aria-pressed={overlay}>{overlay?"Hide landmarks":"Show landmarks"}</button>}
                 <button className={online?"":"primary"} disabled={!online&&source==="clip"&&!file}
                   onClick={()=>online?disconnect():connect()}>{online?"Disconnect":"Connect"}</button>
               </div>}
             </section>
-            <section className="panel session-info">
-              <div className="cap"><h2>{archive?"Saved frame":"Session"}</h2>
-                {summary?.recording && <span className="rec">● REC</span>}
-                <span>{current?.side??side} · Approx. depth</span>
-              </div>
-              <div className="session-inner">
-                <div className="roles">{["Operator","Camera","Vision","Simulator"].map((r,i)=>
-                  <span key={r}><i className={"dot "+(archive||(!stale&&(i===0?online:sample))?"on":"")}/>{r}</span>)}</div>
-                <div>{current?.robot.reason ? text(current.robot.reason) : current?.state??"Idle"} · Neutral {current?.calibration||"—"}</div>
-                {!archive && <div className="record-bar">
-                  <button onClick={()=>command(recording?"finish":"record")} disabled={!sample}>
-                    {recording?"Finish":"Record"}</button>
-                  <span>{summary?.reason?text(summary.reason):summary?.id?
-                    summary.state+" · "+summary.frames+" frames · "+size(summary.size_bytes)+" / "+size(summary.limit_bytes):
-                    "Record saves both views and data locally"}</span>
-                </div>}
-              </div>
-            </section>
           </div>
         </div>
-        {!archive && <section className="panel commands">
-          <div className="guidance" role="status">{notice||guide}</div>
-          <div className="buttons">
-            <button onClick={()=>command("neutral")} disabled={!tracking||locked||armed||!!frozen}>Set neutral</button>
-            <button className="primary" onClick={()=>command("arm")} disabled={!tracking||!calibrated||armed||!!frozen}>Arm</button>
-            <button onClick={()=>command("hold")} disabled={!sample||locked}>Hold</button>
-            <button className="danger" onClick={()=>command("stop")} disabled={!online}>Stop</button>
-            <button onClick={()=>command("reset")} disabled={!locked}>Reset</button>
+        <section className="panel session-info">
+          <div className="session-inner">
+            <div className="roles">{["Operator","Camera","Vision","Simulator"].map((r,i)=>
+              <span key={r}><i className={"dot "+(archive||(!stale&&(i===0?online:sample))?"on":"")}/>{r}</span>)}</div>
+            {current && <div>{current.side} · Neutral {current.calibration||"—"} · Depth estimate</div>}
+            {!archive && <div className="record-bar">
+              {summary?.recording && <span className="rec">● REC</span>}
+              <button onClick={()=>command(recording?"finish":"record")} disabled={!sample}>
+                {recording?"Finish":"Record"}</button>
+              <span>{summary?.reason?text(summary.reason):summary?.id?
+                summary.state+" · "+summary.frames+" frames · "+size(summary.size_bytes)+" / "+size(summary.limit_bytes):
+                "Record saves both views and data locally"}</span>
+            </div>}
           </div>
-        </section>}
-        <Metrics sample={current} ack={rtt}/>
+          {!archive && reference}
+        </section>
+        <Metrics sample={current} ack={archive?undefined:rtt}/>
         <div className="heading"><h2>Frame inspection</h2><div className="identity">
           {current?"#"+current.frame+" · "+current.decoded_ms+" ms · command "+current.seq:"No samples"}</div></div>
         <Inspection sample={current}/>
+        {current && <FrameDetails sample={current}/>}
       </>}
     </main>
   </div>

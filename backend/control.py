@@ -16,6 +16,7 @@ class Controller:
         self.robot = dict(state="HOLD", reason="initializing")
         self.last_tick = now_ms()
         self.failed = False
+        self.last_applied_frame = 0
 
     def stable(self):
         now = now_ms()
@@ -30,7 +31,15 @@ class Controller:
                        calibration=self.calibration, seq=self.seq, frame=self.frame,
                        decoded_ms=self.decoded_ms, target=self.target, render=render)
         try:
-            self.robot, image = await asyncio.to_thread(self.sim.request, command)
+            exchange = asyncio.create_task(asyncio.to_thread(self.sim.request, command))
+            try:
+                self.robot, image = await asyncio.shield(exchange)
+            except asyncio.CancelledError:
+                # Cancellation cannot interrupt the blocking pipe reader.
+                await asyncio.gather(exchange, return_exceptions=True)
+                raise
+            if self.robot["state"] == "ARMED" and action in ("arm", "target"):
+                self.last_applied_frame = self.frame
         except BaseException:
             self.failed = True
             raise
@@ -56,7 +65,10 @@ class Controller:
             if lost:
                 self.streak = 0
                 return await self.rpc("hold", lost, True)
-            self.streak += 1
+            if observation.get("association", "wrist") == "wrist":
+                self.streak += 1
+            else:
+                self.streak = 0
             if self.neutral:
                 try:
                     self.target = self.mapper.map(observation)
@@ -72,12 +84,12 @@ class Controller:
 
     async def action(self, action, reason="operator"):
         async with self.lock:
-            if action in ("neutral", "arm"):
+            if action in ("neutral", "arm", "follow"):
                 if self.robot["state"] != "HOLD":
                     return "hold_required"
-                if not self.stable():
+                if self.frame <= self.last_applied_frame or not self.stable():
                     return "stable_tracking_required"
-                if action == "neutral":
+                if action in ("neutral", "follow"):
                     self.mapper.calibrate(self.observation, self.robot["xyz_m"], self.robot["quat_xyzw"])
                     self.calibration += 1
                     self.neutral = dict(frame=self.frame, xyz_m=self.robot["xyz_m"],
@@ -85,6 +97,11 @@ class Controller:
                                         center=self.mapper.center.tolist(), span_px=float(self.mapper.length),
                                         palm=self.mapper.neutral.tolist())
                     self.target = self.mapper.map(self.observation)
+                    if action == "follow":
+                        error, _ = await self.rpc("neutral", reason)
+                        if error:
+                            return error
+                        action = "arm"
                 elif not self.neutral:
                     return "neutral_required"
             if action in ("stop", "reset"):
