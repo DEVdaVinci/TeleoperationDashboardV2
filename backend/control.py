@@ -39,7 +39,7 @@ class Controller:
                 # Cancellation cannot interrupt the blocking pipe reader.
                 await asyncio.gather(exchange, return_exceptions=True)
                 raise
-            if self.robot["state"] == "ARMED" and action in ("arm", "target"):
+            if self.robot["state"] == "ARMED" and action in ("arm", "resume", "target"):
                 self.last_applied_frame = self.frame
         except BaseException:
             self.failed = True
@@ -123,20 +123,11 @@ class Controller:
                                         center=self.mapper.center.tolist(), span_px=float(self.mapper.length),
                                         palm=self.mapper.neutral.tolist())
                     self.target = self.mapper.map(self.observation)
-                    if self.resume_required:
-                        # Hold latches measured joints. Start the jaw there too,
-                        # even if the operator changed pinch during the pause.
-                        measured = self.robot.get("joints_rad")
-                        jaw = measured[5] if measured is not None else self.robot["gripper_rad"]
-                        jaw = max(0., min(1.5, jaw))
-                        self.mapper.opening = jaw
-                        self.target.update(xyz_m=self.robot["xyz_m"], quat_xyzw=self.robot["quat_xyzw"],
-                                           gripper_rad=jaw)
                     if action == "follow":
                         error, _ = await self.rpc("neutral", reason)
                         if error:
                             return error
-                        action = "arm"
+                        action = "resume" if self.resume_required else "arm"
                 elif not self.neutral:
                     return "neutral_required"
             if action in ("stop", "reset"):
@@ -144,6 +135,16 @@ class Controller:
                 self.resume_required = False
                 self.streak = 0
             error, _ = await self.rpc(action, reason)
-            if not error and action == "arm":
+            if not error and action == "resume":
+                # Pair the hand with the feedback from the actual arm tick.
+                # The physics thread advanced while the neutral RPC was in flight.
+                pose = self.robot
+                self.mapper.calibrate(self.observation, pose["xyz_m"], pose["quat_xyzw"])
+                self.neutral.update(xyz_m=pose["xyz_m"], quat_xyzw=pose["quat_xyzw"])
+                joints = pose.get("joints_rad")
+                jaw = joints[5] if joints is not None else pose["gripper_rad"]
+                self.mapper.opening = max(0., min(1.5, jaw))
+                self.target["gripper_rad"] = self.mapper.opening
+                self.target.update(xyz_m=pose["xyz_m"], quat_xyzw=pose["quat_xyzw"])
                 self.resume_required = False
             return error

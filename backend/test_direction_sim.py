@@ -19,9 +19,12 @@ class FixedStation:
     def __init__(self, robot):
         self.robot = robot
         self.gate = Interlock(robot, "demo", "cam")
+        self.delay = 0.
 
     def request(self, command):
         error = ""
+        # The production clock continues stepping under gravity even in Hold.
+        self.robot.step(self.delay)
         if command["action"] != "observe":
             error = self.gate.accept(command, 1000)
         state = self.robot.state()
@@ -86,10 +89,17 @@ class DirectionSimulationTests(unittest.IsolatedAsyncioTestCase):
         await track(pose("Left", closer=20, right=-100, pinch=True))
         np.testing.assert_allclose(robot.data.ctrl, held)
         self.assertEqual(station.gate.state, "HOLD")
-        measured = robot.data.qpos.copy()
+        station.delay = .015
         self.assertFalse(await controller.action("resume"))
+        measured = robot.data.qpos.copy()
+        np.testing.assert_allclose(controller.mapper.origin, robot.state()["xyz_m"])
         self.assertEqual(station.gate.state, "ARMED")
         # An exact rebase must not let the IK home prior move any actuator.
         np.testing.assert_allclose(robot.goal, measured, atol=1e-8)
         robot.step(.005)
         np.testing.assert_allclose(robot.data.ctrl, measured, atol=1e-8)
+        # The first stationary observation must not pull the five arm
+        # actuators toward home. Pinch is free to change the jaw again.
+        await controller.update(controller.frame + 1, 1000, pose("Left", closer=20, right=-100, pinch=True))
+        np.testing.assert_allclose(robot.goal[:5], measured[:5], atol=1e-8)
+        self.assertLess(robot.goal[5], measured[5])
