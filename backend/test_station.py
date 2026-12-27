@@ -165,5 +165,7 @@ class AccessTests(TransactionTestCase):
         socket = self.socket(cookie)
         await socket.connect()
         self.assertEqual((await socket.receive_json_from())["type"], "error")
+        # Daphne can send 1000 or an application code in 3000–4999.
+        self.assertEqual((await socket.receive_output())["code"], 4511)
         await socket.disconnect()
         self.assertIsNone(station.active)
