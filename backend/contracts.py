@@ -4,7 +4,7 @@ from time import monotonic_ns
 from typing import NotRequired, TypedDict
 
 MAX_AGE = 500
-ACTIONS = ("follow", "neutral", "arm", "hold", "stop", "reset", "record", "finish", "directions")
+ACTIONS = ("follow", "neutral", "arm", "hold", "stop", "reset", "record", "finish", "directions", "resume")
 
 
 def valid_invert(value):

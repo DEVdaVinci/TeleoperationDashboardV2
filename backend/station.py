@@ -206,7 +206,7 @@ class Operator(AsyncWebsocketConsumer):
             await self.emit(type="ack", ok=False, reason="invalid_or_duplicate")
             return
         self.client_seq = seq
-        if action in ("follow", "arm") and (not self.camera or not self.preview or
+        if action in ("follow", "resume", "arm") and (not self.camera or not self.preview or
                 (self.preview.pending is not None and now_ms() - self.preview.sent_ms > 1500)):
             error = "preview_unavailable"
         elif action == "directions":
