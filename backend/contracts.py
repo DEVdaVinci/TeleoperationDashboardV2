@@ -4,7 +4,13 @@ from time import monotonic_ns
 from typing import NotRequired, TypedDict
 
 MAX_AGE = 500
-ACTIONS = ("follow", "neutral", "arm", "hold", "stop", "reset", "record", "finish")
+ACTIONS = ("follow", "neutral", "arm", "hold", "stop", "reset", "record", "finish", "directions")
+
+
+def valid_invert(value):
+    """Directions are an atomic replacement. Reject partial updates and numeric flags."""
+    return (isinstance(value, dict) and value.keys() == {"x", "y", "z"}
+            and all(type(flag) is bool for flag in value.values()))
 
 
 def now_ms():

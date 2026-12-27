@@ -11,7 +11,7 @@ from uuid import uuid4
 from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncWebsocketConsumer
 
-from contracts import ACTIONS, MAX_AGE, now_ms
+from contracts import ACTIONS, MAX_AGE, now_ms, valid_invert
 from control import Controller
 from history.service import open_session
 from simulator import Simulator
@@ -194,7 +194,12 @@ class Operator(AsyncWebsocketConsumer):
                 await self.emit(type="pong")
                 return
             seq, action = data["seq"], data["action"]
-            if (set(data) != {"action", "seq"} or action not in ACTIONS
+            fields = {"action", "seq"}
+            if action == "directions":
+                fields.add("invert")
+                if not valid_invert(data.get("invert")):
+                    raise ValueError
+            if (set(data) != fields or action not in ACTIONS
                     or type(seq) is not int or not self.client_seq < seq < 2**53):
                 raise ValueError
         except (TypeError, ValueError, KeyError):
@@ -204,6 +209,8 @@ class Operator(AsyncWebsocketConsumer):
         if action in ("follow", "arm") and (not self.camera or not self.preview or
                 (self.preview.pending is not None and now_ms() - self.preview.sent_ms > 1500)):
             error = "preview_unavailable"
+        elif action == "directions":
+            error = await self.control.directions(data["invert"])
         elif action in ("record", "finish"):
             method = self.recorder.start if action == "record" else self.recorder.finish
             error = "" if await method() else "recording_unavailable"
@@ -211,6 +218,7 @@ class Operator(AsyncWebsocketConsumer):
             error = await self.control.action(action)
         ack = dict(type="ack", seq=seq, action=action, ok=not error, reason=error,
                    frame=self.control.frame, applied_seq=self.control.robot.get("applied_seq"),
+                   invert=self.control.mapper.invert.copy(), resume_required=self.control.resume_required,
                    state=self.control.robot["state"], ack_ms=now_ms() - started,
                    recording=self.recorder.status())
         await self.recorder.event(ack)
@@ -233,9 +241,10 @@ class Operator(AsyncWebsocketConsumer):
                          target=control.target, robot=robot, state=robot["state"],
                          stable=control.stable() and (robot["state"] != "HOLD" or
                                                        control.frame > control.last_applied_frame),
-                         seq=control.seq, rejected=rejected,
+                         seq=control.seq, rejected=rejected, resume_required=control.resume_required,
                          settings=dict(depth="approximate", side=self.side, source=self.source,
-                                       gain=control.mapper.gain, max_age_ms=MAX_AGE),
+                                       gain=control.mapper.gain, max_age_ms=MAX_AGE,
+                                       invert=control.mapper.invert.copy()),
                          timing=dict(pose_ms=pose_ms, queue_ms=start-decoded_ms,
                                      camera_ms=max(0,pose_end-start-pose_ms), sim_ms=end-pose_end,
                                      render_ms=robot.get("render_ms"),
