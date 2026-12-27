@@ -1,6 +1,8 @@
+import json
 import tempfile
 import uuid
 from pathlib import Path
+from unittest.mock import patch
 
 from asgiref.sync import async_to_sync
 from django.test import Client, TransactionTestCase, override_settings
@@ -45,7 +47,7 @@ class SavedSessionTests(TransactionTestCase):
         self.assertEqual(result["state"], "complete")
         url = f"/api/recordings/{result['id']}/"
         history = self.client.get("/api/sessions/").json()
-        self.assertEqual(history[0]["calibration"], {"scale": 0.48})
+        self.assertEqual(history[0]["calibration"], {"id": 1, "scale": 0.48})
         self.assertEqual(history[0]["recordings"][0]["duration_ms"], 173)
         session = self.client.get("/api/sessions/demo/").json()
         self.assertEqual(session["events"][0]["payload"]["seq"], 4)
@@ -80,3 +82,108 @@ class SavedSessionTests(TransactionTestCase):
             result = async_to_sync(self.record)()
         self.assertEqual(result["reason"], "recording_limit")
         self.assertEqual(Recording.objects.get().state, "incomplete")
+
+    def test_idle_settings_update_without_recalibration(self):
+        async def update_params():
+            recorder = await open_session("demo", self.owner, "Right", "synthetic")
+            try:
+                await recorder.sample(self.saved | {"neutral": None}, b"private", b"private")
+            finally:
+                await recorder.close()
+
+        async_to_sync(update_params)()
+        summary = self.client.get("/api/sessions/").json()[0]
+        self.assertIsNone(summary["calibration"])
+        self.assertEqual(summary["settings"], self.saved["settings"])
+
+    def test_metadata_without_a_recording_excludes_raw_observations(self):
+        async def live():
+            recorder = await open_session("demo", self.owner, "Right", "synthetic")
+            try:
+                await recorder.sample(self.saved | {"neutral": {"frame": 3, "observation": hand()},
+                                                    "settings": {"depth": "estimated"}}, b"private", b"private")
+            finally:
+                await recorder.close()
+
+        async_to_sync(live)()
+        history = self.client.get("/api/sessions/").json()[0]
+        self.assertEqual(history["calibration"], {"id": 1, "frame": 3})
+        self.assertEqual(history["settings"], {"depth": "estimated"})
+        self.assertFalse(history["recordings"])
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_live_checkpoint_and_two_takes(self):
+        async def run():
+            recorder = await open_session("demo", self.owner, "Right", "synthetic")
+            try:
+                for start in (1, 101):
+                    self.assertTrue(await recorder.start())
+                    for frame in range(start, start + 17):
+                        await recorder.sample(self.saved | {"frame": frame, "decoded_ms": 1000 + 70*frame},
+                                              b"camera", b"robot")
+                    # A second start acts as a queue barrier, without finishing this take.
+                    self.assertFalse(await recorder.start())
+                    active = await Recording.objects.aget(id=recorder.status()["id"])
+                    self.assertEqual(len(active.index), 16)
+                    self.assertEqual(active.index[-1]["frame"], start + 15)
+                    self.assertTrue(await recorder.finish())
+            finally:
+                await recorder.close()
+
+        async_to_sync(run)()
+        recordings = Recording.objects.order_by("started_at")
+        self.assertEqual(len(recordings), 2)
+        for row, first in zip(recordings, (1, 101), strict=True):
+            manifest = json.loads((self.root / str(row.pk) / "manifest.json").read_bytes())
+            self.assertEqual(manifest["index"], row.index)
+            self.assertEqual(manifest["size_bytes"], row.size_bytes)
+            self.assertEqual(manifest["state"], "complete")
+            self.assertEqual(len(row.index), 17)
+            self.assertEqual(row.index[0]["ms"], 0)
+            self.assertEqual(row.index[-1]["ms"], 1120)
+            response = self.client.get(f"/api/recordings/{row.pk}/16/").json()
+            self.assertEqual(response["telemetry"]["frame"], first + 16)
+
+    def test_low_disk_keeps_last_playable_frame(self):
+        async def run():
+            recorder = await open_session("demo", self.owner, "Right", "synthetic")
+            try:
+                self.assertTrue(await recorder.start())
+                await recorder.sample(self.saved, b"camera", b"robot")
+                self.assertFalse(await recorder.start())
+                with patch("history.archive.shutil.disk_usage") as usage:
+                    usage.return_value.free = 0
+                    await recorder.sample(self.saved | {"frame": 4}, b"missing", b"missing")
+                    self.assertFalse(await recorder.finish())
+            finally:
+                await recorder.close()
+            return recorder.status()
+
+        with self.assertLogs("history.service", level="ERROR"):
+            status = async_to_sync(run)()
+        self.assertEqual(status["reason"], "low_disk_space")
+        row = Recording.objects.get()
+        self.assertEqual(row.state, "incomplete")
+        self.assertEqual(len(row.index), 1)
+        self.assertEqual(self.client.get(f"/api/recordings/{row.pk}/0/").json()["telemetry"], self.saved)
+
+    def test_failed_manifest_keeps_only_flushed_index(self):
+        async def run():
+            recorder = await open_session("demo", self.owner, "Right", "synthetic")
+            try:
+                self.assertTrue(await recorder.start())
+                await recorder.sample(self.saved, b"first", b"robot")
+                self.assertFalse(await recorder.start())
+                await recorder.sample(self.saved | {"frame": 4}, b"second", b"robot")
+                with patch("history.archive.Archive.manifest", side_effect=OSError("disk full")):
+                    self.assertFalse(await recorder.finish())
+            finally:
+                await recorder.close()
+
+        with self.assertLogs("history.service", level="ERROR"):
+            async_to_sync(run)()
+        row = Recording.objects.get()
+        self.assertEqual(row.state, "incomplete")
+        self.assertEqual(row.reason, "write_failed")
+        self.assertEqual(len(row.index), 1)
+        self.assertEqual(self.client.get(f"/api/recordings/{row.pk}/0/").json()["telemetry"], self.saved)
