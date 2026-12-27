@@ -49,6 +49,18 @@ class LatestFrames:
             "decode_fps": round(self.decoded * 1000 / max(1, now - self.started), 2),
         }
 
+    def failure(self, state):
+        """Keep local capture failures distinct from relay and decoder failures."""
+        if state in ("failed", "closed"):
+            return "WebRTC peer closed or failed. Check TURN and reconnect."
+        if self.last is None and now_ms() - self.started > 20_000:
+            if state != "connected":
+                return "WebRTC did not connect. Check TURN and reconnect."
+            return "WebRTC connected but no frames decoded. Check the selected video source."
+        if self.last is not None and now_ms() - self.last > 10_000:
+            return "Decoded video stalled. Check the camera or clip and reconnect."
+        return None
+
     async def consume(self, process):
         while True:
             number, stamp, frame = await self.waiting.get()
@@ -134,8 +146,11 @@ class Camera(AsyncJsonWebsocketConsumer):
                                   "sdp": peer.localDescription.sdp})
             if not self.closed and not self.owner.closing:
                 self.task = asyncio.create_task(self.stream(tracks[0]))
+        except TimeoutError:
+            await self.error("Camera answer timed out. Reconnect to the station.")
+            await self.close(code=4408)
         except Exception:
-            logger.warning("Camera negotiation failed", exc_info=True)
+            logger.warning("Camera negotiation failed")
             await self.error("Expected one video track and no audio or data channels.")
             await self.close(code=4400)
 
@@ -145,28 +160,27 @@ class Camera(AsyncJsonWebsocketConsumer):
         async def report():
             while True:
                 await asyncio.sleep(1)
-                stats = frames.stats()
-                if self.peer.connectionState in ("failed", "closed"):
-                    return
-                if stats["last_frame_age_ms"] is None and now_ms() - frames.started > 20_000:
-                    return
-                if (stats["last_frame_age_ms"] or 0) > 10_000:
-                    return
-                await self.send_json({"type": "stats", **stats})
+                state = self.peer.connectionState
+                reason = frames.failure(state)
+                if reason:
+                    return reason
+                await self.send_json({"type": "stats", "peer_state": state, **frames.stats()})
 
         tasks = [asyncio.create_task(work) for work in
                  (frames.pump(track), frames.consume(self.owner.process), report())]
         try:
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            reason = "Camera input ended. Check the selected video source."
             for task in done:
-                task.result()
+                reason = task.result() or reason
         except Exception:
             logger.exception("Camera processing failed")
+            reason = "Frame processing failed. Check vision and simulator logs."
         finally:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-        await self.error("Camera stream ended or stalled. Check the source and TURN connection.")
+        await self.error(reason)
         await self.close(code=1011)
 
     async def shutdown(self, *, disconnected=False):
