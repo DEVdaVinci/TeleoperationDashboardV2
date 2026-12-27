@@ -1,0 +1,56 @@
+name: Station checks
+
+on:
+  push:
+    branches: [codex-main, main]
+  pull_request:
+    branches: [codex-main, main]
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      COMPOSE_PROJECT_NAME: station-ci-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Stage checksum-verified model assets
+        run: python tools/models.py
+      - name: Build the CPU image and wait for PostgreSQL
+        run: |
+          docker compose config --quiet
+          docker compose build api
+          docker compose up -d --wait --wait-timeout 120 db
+      - name: Check and apply migrations to a fresh database
+        run: |
+          docker compose run --rm api python manage.py makemigrations --check --dry-run
+          docker compose run --rm api python manage.py migrate --noinput
+          docker compose run --rm api python manage.py migrate --check
+      - name: Run Django, media and simulator tests
+        run: docker compose run --rm api python manage.py test --noinput
+      - name: Release this run's database and recordings
+        if: always()
+        run: docker compose down --volumes
+
+  frontend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - run: npm ci --no-audit --no-fund
+      - run: npm test
+      - run: npm run build
