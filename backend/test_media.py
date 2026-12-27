@@ -34,7 +34,7 @@ class Generated(VideoStreamTrack):
 class StreamingTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         frames = self.frames = asyncio.Queue()
-        self.owner = SimpleNamespace(process=frames.put, camera_lost=AsyncMock())
+        self.owner = SimpleNamespace(closing=False, camera_lost=AsyncMock())
 
         async def observe(n, stamp, rgb, stats):
             await frames.put((n, stamp, rgb, stats))

@@ -128,9 +128,12 @@ class Camera(AsyncJsonWebsocketConsumer):
                 if len(tracks) != 1 or tracks[0].kind != "video" or peer.sctp:
                     raise ValueError("One video track required")
                 await peer.setLocalDescription(await peer.createAnswer())
+            if self.closed or self.owner.closing:
+                return
             await self.send_json({"type": "answer", "request_id": request_id,
                                   "sdp": peer.localDescription.sdp})
-            self.task = asyncio.create_task(self.stream(tracks[0]))
+            if not self.closed and not self.owner.closing:
+                self.task = asyncio.create_task(self.stream(tracks[0]))
         except Exception:
             logger.warning("Camera negotiation failed", exc_info=True)
             await self.error("Expected one video track and no audio or data channels.")
