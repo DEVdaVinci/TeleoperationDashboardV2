@@ -68,7 +68,8 @@ class DirectionHoldTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.c.action("resume"), "")
         self.assertFalse(self.c.resume_required)
         self.assertEqual(await self.c.action("resume"), "resume_not_required")
-        self.assertEqual(self.sim.goal, self.sim.pose)
+        self.assertIsNone(self.sim.goal)
+        self.assertEqual(self.c.target, self.sim.pose)
         self.assertEqual(self.c.mapper.opening, .25)
 
     async def test_same_mask_is_a_noop_and_stopped_stays_latched(self):

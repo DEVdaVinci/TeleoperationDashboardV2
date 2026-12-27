@@ -31,13 +31,27 @@ class SimulatorTests(unittest.TestCase):
         self.assertEqual(self.gate.reason, "expired")
         self.assertEqual(self.send(3, "target"), "arm_required")
 
+    def test_resume_checks_freshness_then_waits_for_a_new_target(self):
+        self.assertEqual(self.send(3, "resume"), "neutral_required")
+        self.assertFalse(self.send(4, "hold", reason="directions_changed"))
+        self.assertEqual(self.send(5, "resume", frame=2), "duplicate")
+        self.assertEqual(self.send(6, "resume", decoded_ms=1), "expired")
+        self.assertIsNone(self.robot.goal)
+        self.assertFalse(self.send(7, "resume"))
+        self.assertEqual(self.gate.state, "ARMED")
+        self.assertIsNone(self.robot.goal)
+        self.assertFalse(self.send(8, "target"))
+        self.assertEqual(self.robot.goal, sample()["target"])
+
     def test_stop_latch(self):
         self.send(3, "stop")
         self.assertEqual(self.send(4, "arm"), "stopped")
+        self.assertEqual(self.send(5, "resume"), "stopped")
         self.assertIsNone(self.robot.goal)
-        self.send(5, "reset")
+        self.send(6, "reset")
         self.assertEqual(self.gate.state, "HOLD")
-        self.assertEqual(self.send(6, "arm"), "neutral_required")
+        self.assertEqual(self.send(7, "resume"), "neutral_required")
+        self.assertEqual(self.send(8, "arm"), "neutral_required")
 
     def test_bad_inputs(self):
         for changes, reason in [({"decoded_ms": 1}, "expired"), ({"frame": 2}, "duplicate"),

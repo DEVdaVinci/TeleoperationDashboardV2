@@ -54,10 +54,10 @@ class Interlock:
             self.hold("ready")
             self.calibration += 1
             self.needs_neutral = False
-        elif action in ("arm", "target"):
+        elif action in ("arm", "resume", "target"):
             if action == "target" and self.state != "ARMED":
                 return "arm_required"
-            if action == "arm" and (self.needs_neutral or self.state != "HOLD"):
+            if action in ("arm", "resume") and (self.needs_neutral or self.state != "HOLD"):
                 return "neutral_required"
             reason = rejection(cmd, self.session, self.stream, self.calibration,
                                previous_seq, self.frame, now)
@@ -66,7 +66,12 @@ class Interlock:
             if reason:
                 self.hold(reason)
                 return reason
-            self.robot.apply(cmd["target"])
+            if action == "resume":
+                # Re-latch on the physics thread after all freshness checks.
+                # A held arm can settle between RPCs. Never solve the old pose.
+                self.robot.hold()
+            else:
+                self.robot.apply(cmd["target"])
             self.last_decoded = cmd["decoded_ms"]
             self.frame = cmd["frame"]
             self.deadline = cmd["decoded_ms"] + MAX_AGE
