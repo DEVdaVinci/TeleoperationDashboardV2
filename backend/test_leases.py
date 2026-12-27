@@ -103,6 +103,66 @@ class LeaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sim.gate.reason, reason)
         self.assertIsNone(self.sim.goal)
 
+    async def test_direction_retry_does_not_pause_or_extend_arm(self):
+        await self.arm()
+        original = self.sim.gate.seq, self.sim.gate.deadline
+        initial = dict.fromkeys("xyz", False)
+        for seq, flags, accepted in [(1, initial | {"x": True}, False),
+                                     (2, initial | {"z": 1}, False),
+                                     (2, initial, True)]:
+            await self.op.receive(json.dumps(dict(seq=seq, action="directions", invert=flags)))
+            ack = await self.message()
+            self.assertEqual(ack["ok"], accepted, ack)
+            self.assertEqual(self.control.mapper.invert, initial)
+            self.assertEqual(self.sim.gate.state, "ARMED")
+            self.assertEqual((self.sim.gate.seq, self.sim.gate.deadline), original)
+        self.sim.gate.tick(self.sim.gate.deadline + 1)
+        self.held("expired")
+
+    async def test_direction_ack_and_recorded_frame_survive_loss_and_later_edits(self):
+        await self.arm()
+        flags = dict(x=True, y=False, z=True)
+        await self.op.receive(json.dumps(dict(seq=2, action="directions", invert=flags)))
+        edited = await self.message()
+        saved_event = self.recorder.event.await_args.args[0]
+        self.assertTrue(edited["ok"], edited)
+        self.assertTrue(edited["resume_required"])
+        self.assertEqual(edited["state"], "HOLD")
+        self.assertEqual(edited["applied_seq"], self.sim.gate.seq)
+        self.held("directions_changed")
+        await self.op.process(4, now_ms(), None, {})
+        self.assertEqual((await self.message())["settings"]["invert"], flags)
+        held = self.recorder.sample.await_args.args[0]
+        # One observation RPC follows the acknowledged hold.
+        self.assertEqual(held["seq"], edited["applied_seq"] + 1)
+        self.assertTrue(held["resume_required"])
+        self.assertIsNone(held["target"])
+
+        await self.control.update(5, now_ms(), hand() | {"tracked": False})
+        for frame in range(6, 10):
+            await self.control.update(frame, now_ms(), hand())
+        self.assertTrue(self.control.stable())
+        self.held("tracking_lost")
+        for seq, action in enumerate(("follow", "arm", "neutral"), start=3):
+            await self.op.receive(json.dumps(dict(seq=seq, action=action)))
+            self.assertEqual((await self.message())["reason"], "resume_required")
+        self.assertIsNone(self.sim.goal)
+        await self.op.receive('{"action":"resume","seq":6}')
+        resumed = await self.message()
+        self.assertTrue(resumed["ok"], resumed)
+        self.assertEqual(resumed["state"], "ARMED")
+        self.assertFalse(resumed["resume_required"])
+
+        await self.op.receive(json.dumps(dict(seq=7, action="directions",
+                                              invert=dict.fromkeys("xyz", False))))
+        self.assertTrue((await self.message())["ok"])
+        self.assertEqual(edited["invert"], flags)
+        self.assertEqual(held["settings"]["invert"], flags)
+        self.assertEqual(saved_event["invert"], flags)
+        await self.op.camera_lost()
+        await self.op.receive('{"action":"resume","seq":8}')
+        self.held("camera_lost")
+
     async def test_initialization_token_is_scoped_and_single_use(self):
         camera = self.ready["camera"]
         self.assertIsNone(station.claim_camera(camera, "another_session"))
