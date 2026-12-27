@@ -4,7 +4,7 @@ from time import monotonic_ns
 from typing import TypedDict
 
 MAX_AGE = 500
-ACTIONS = ("neutral", "arm", "hold", "stop", "reset", "record", "finish")
+ACTIONS = ("follow", "neutral", "arm", "hold", "stop", "reset", "record", "finish")
 
 
 def now_ms():

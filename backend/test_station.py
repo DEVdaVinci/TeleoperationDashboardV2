@@ -46,6 +46,28 @@ class OperatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(other.stable())
         self.assertEqual(await other.action("neutral"), "stable_tracking_required")
 
+    async def test_start_and_resume_at_measured_pose(self):
+        c = Controller("demo", "cam", Fixture(), Mapper())
+        self.assertEqual(await c.action("follow"), "stable_tracking_required")
+        for n in range(1, 4):
+            await c.update(n, now_ms(), hand())
+        self.assertFalse(await c.action("follow"))
+        self.assertEqual(c.robot["state"], "ARMED")
+        self.assertEqual(c.calibration, 1)
+        await c.update(4, now_ms(), hand() | {"tracked": False})
+        self.assertEqual(c.robot["state"], "HOLD")
+        for n in range(5, 8):
+            await c.update(n, now_ms(), hand() | {"association": "continuity"})
+        self.assertEqual(await c.action("follow"), "stable_tracking_required")
+        for n in range(8, 11):
+            await c.update(n, now_ms(), hand())
+        self.assertEqual(c.robot["state"], "HOLD")
+        self.assertFalse(await c.action("follow"))
+        self.assertEqual(c.calibration, 2)
+        self.assertEqual(c.robot["state"], "ARMED")
+        await c.action("stop")
+        self.assertEqual(await c.action("follow"), "hold_required")
+
     async def test_reacquisition(self):
         fake = Fixture()
         control = Controller("demo", "cam", fake, Mapper())

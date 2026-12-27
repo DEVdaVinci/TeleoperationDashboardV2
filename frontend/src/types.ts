@@ -6,9 +6,10 @@ export type RecordingState = {
 }
 export type Sample = {
   type:"frame"; session:string; stream:string; frame:number; side:"Left"|"Right"
-  source:string; decoded_ms:number; seq:number; stable:boolean; calibration:number
+  settings:{gain?:number; depth:string}; source:string; decoded_ms:number; seq:number; stable:boolean; calibration:number
   neutral:unknown; target:Target|null; state:string; rejected:string
   observation:{
+    association?:"wrist"|"continuity"|"none"; tracking_reason?:string
     tracked:boolean; arm:Point[]; uv:Point[]; world:Point[]; hands:number; label:string|null
     local:Point[]; camera:Point[]; depth_mode:string; aspect:number
   }

@@ -19,25 +19,30 @@ export class Link {
   private latest = 0
   private pong = performance.now()
   private beat = 0
+  private deadline = 0
+  private waiting = 0
 
   constructor(private status:(m:Message,ms?:number)=>void, private show:(s:Sample)=>void,
               private failure:(error:string)=>void) {}
 
-  async connect(side:string, source:"webcam"|File, video:HTMLVideoElement) {
+  async connect(side:string, source:"webcam"|File, video:HTMLVideoElement, gain:string) {
+    this.deadline = window.setTimeout(()=>this.fail("Station startup timed out. Check Docker and model setup."),47000)
     try {
       const response = await fetch("/api/health/", {signal:this.life.signal})
       if (!response.ok) throw Error("Station unavailable")
-      const channel = this.control = socket("control/?side="+side+"&source="+(source==="webcam"?"webcam":"clip"))
-      channel.onclose = () => this.fail("Station disconnected. Reconnect and set neutral.")
+      const channel = this.control = socket("control/?gain="+gain+"&side="+side+"&source="+(source==="webcam"?"webcam":"clip"))
+      channel.onclose = () => this.fail("Station disconnected. Check that Docker is running, then connect again.")
       channel.onmessage = event => {
         if(this.life.signal.aborted) return
         const data = JSON.parse(event.data)
         if(data.type==="ready") {
+          clearTimeout(this.deadline)
           this.pong = performance.now()
           this.beat = window.setInterval(()=>{
             if(performance.now()-this.pong>4500) return this.fail("Station heartbeat lost")
             if(channel.readyState===1) channel.send(JSON.stringify({type:"tick"}))
           },400)
+          this.waiting=window.setTimeout(()=>this.fail("Camera permission or video timed out. Allow video and retry."),35000)
           const stream = this.preview = socket("preview/")
           stream.binaryType = "arraybuffer"
           stream.onopen = ()=>stream.send(JSON.stringify({token:data.preview}))
@@ -53,7 +58,7 @@ export class Link {
           this.join(data.frame)
           return
         } else if(data.type==="busy" || data.type==="error") {
-          this.fail(data.reason)
+          this.fail(data.reason || "Station unavailable")
           return
         } else if(data.type==="ack"){
           const start = this.pending.get(data.seq)
@@ -81,9 +86,16 @@ export class Link {
     const row = this.telemetry.get(frame)
     const urls = this.images.get(frame)
     if(row && urls){
+      clearTimeout(this.waiting)
       this.show({...row,...urls})
       this.latest = frame
       this.preview?.send(JSON.stringify({frame}))
+    }
+    for(const n of this.images.keys()) {
+      if(n>this.latest && n<frame-12 && !this.telemetry.has(n)) {
+        this.preview?.send(JSON.stringify({frame:n}))
+        this.latest=n
+      }
     }
     for(const n of this.telemetry.keys()) {
       if(n<=this.latest || this.telemetry.size>12) this.telemetry.delete(n)
@@ -111,6 +123,9 @@ export class Link {
   }
 
   close() {
+    if(this.life.signal.aborted)return
+    clearTimeout(this.deadline)
+    clearTimeout(this.waiting)
     clearInterval(this.beat)
     this.control?.close()
     this.life.abort()

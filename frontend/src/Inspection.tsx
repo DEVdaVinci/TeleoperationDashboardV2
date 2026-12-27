@@ -24,7 +24,7 @@ function skeleton(points: XY[]) {
   </>
 }
 
-function CameraMap({sample}: {sample: Sample}) {
+export function CameraMap({sample}: {sample: Sample}) {
   const {arm, uv, aspect} = sample.observation
   const height = 400 * aspect
   const mirror = ([x, y]: Point): XY => [400 * (1 - x), height * y]

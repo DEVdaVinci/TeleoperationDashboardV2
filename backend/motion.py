@@ -134,7 +134,8 @@ def span(pix):
 class Mapper:
     """Establish a new neutral against the measured site for each rearm."""
 
-    def __init__(self):
+    def __init__(self, gain=1.0):
+        self.gain = gain
         self.origin = None
 
     def calibrate(self, obs: Observation, xyz_m, quat_xyzw):
@@ -158,7 +159,7 @@ class Mapper:
         dx, dy = pix[9] - self.center
         delta = np.array([.0026 * (span(pix) - self.length), .00048 * dx, -.00072 * dy])
         # Keep the full workspace request visible. IK reports unreachable poses.
-        goal = np.clip(self.origin + delta, [.08, -.25, .015], [.41, .25, .41])
+        goal = np.clip(self.origin + self.gain * delta, [.08, -.25, .015], [.41, .25, .41])
         self.position += np.clip(.46 * (goal - self.position), -.025, .025)
         desired = AXES @ palm(world) @ self.neutral.T @ AXES.T @ self.base
         rot = rotation_vector(self.rotation.T @ desired)

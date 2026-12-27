@@ -28,6 +28,14 @@ class MappingTests(unittest.TestCase):
         obs["world"][8] = [.11, 0., 0.]
         self.assertGreater(self.mapper.map(obs)["gripper_rad"], .8)
 
+    def test_reduced_translation_gain(self):
+        slow = Mapper(.5)
+        slow.calibrate(hand(), self.neutral, [0, 0, 0, 1])
+        observation = hand()
+        for landmark in observation["uv"]:
+            landmark[0] -= .1
+        self.assertAlmostEqual(slow.map(observation)["xyz_m"][1], -.04608 * .46 * .5)
+
     def test_both_sides_use_raw_axes(self):
         for side in ("Left", "Right"):
             obs = hand()
